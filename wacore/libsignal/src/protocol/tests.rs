@@ -1,5 +1,64 @@
 // SPDX-License-Identifier: MIT
 use super::*;
+
+#[test]
+fn receiver_state_inheritance_never_copies_a_signing_secret() {
+    let pair = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let mut previous = SenderKeyRecord::new_empty();
+    previous
+        .add_sender_key_state(3, 17, 5, &[7; 32], pair.public_key, Some(pair.private_key))
+        .unwrap();
+    let before = previous.serialize().unwrap();
+    let mut destination = SenderKeyRecord::new_empty();
+    assert!(!destination.inherit_receiver_state(&previous, 17, &pair.public_key));
+    assert!(destination.is_empty());
+    assert_eq!(previous.serialize().unwrap(), before);
+}
+#[test]
+fn sender_key_recovery_fence_survives_record_projections() {
+    let mut record = SenderKeyRecord::new_empty();
+    assert!(!record.legacy_receiver_recovery_disabled());
+    record.disable_legacy_receiver_recovery();
+    let pair = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let mut previous = SenderKeyRecord::new_empty();
+    previous
+        .add_sender_key_state(3, 17, 0, &[7; 32], pair.public_key, None)
+        .unwrap();
+    assert!(!record.inherit_receiver_state(&previous, 17, &pair.public_key));
+    let bytes = record.serialize().unwrap();
+    assert!(
+        SenderKeyRecord::deserialize(&bytes)
+            .unwrap()
+            .legacy_receiver_recovery_disabled()
+    );
+    let stored = record.serialize_for_store(&[7; 16]).unwrap();
+    for incarnation in [[7; 16], [8; 16]] {
+        assert!(
+            SenderKeyRecord::deserialize_for_store(&stored, &incarnation)
+                .unwrap()
+                .legacy_receiver_recovery_disabled()
+        );
+    }
+    let components = record.into_components().unwrap();
+    assert!(
+        SenderKeyRecord::from_components(components)
+            .unwrap()
+            .legacy_receiver_recovery_disabled()
+    );
+}
+
+#[test]
+fn sender_key_recovery_policy_rejects_ambiguous_storage_fields() {
+    for fields in [vec![0xb0, 0x06, 2], vec![0xb0, 0x06, 1, 0xb0, 0x06, 0]] {
+        assert!(SenderKeyRecord::deserialize(&fields).is_err());
+    }
+    assert!(
+        !SenderKeyRecord::deserialize(&[])
+            .unwrap()
+            .legacy_receiver_recovery_disabled()
+    );
+}
+
 use async_trait::async_trait;
 use rand::SeedableRng;
 use std::{
@@ -609,14 +668,12 @@ fn cancelling_pending_commit_does_not_cancel_queued_restoration() {
 fn signed_key_helper_stores_seconds_and_clamps_pre_epoch() {
     let mut rng = rand::rngs::StdRng::seed_from_u64(2);
     let key = KeyPair::generate(&mut rng);
-    let timestamp = chrono::DateTime::from_timestamp(1_700_000_000, 123_000_000).unwrap();
     let record =
-        crate::store::record_helpers::new_signed_pre_key_record(4, &key, [5; 64], timestamp)
+        crate::store::record_helpers::new_signed_pre_key_record(4, &key, [5; 64], 1_700_000_000)
             .unwrap();
     assert_eq!(record.timestamp, Some(1_700_000_000));
-    let negative = chrono::DateTime::from_timestamp(-1, 0).unwrap();
     assert_eq!(
-        crate::store::record_helpers::new_signed_pre_key_record(4, &key, [5; 64], negative)
+        crate::store::record_helpers::new_signed_pre_key_record(4, &key, [5; 64], -1)
             .unwrap()
             .timestamp,
         Some(0)
@@ -2354,5 +2411,20 @@ fn activating_another_own_sender_state_rebinds_reservation_before_publication() 
         let reloaded =
             SenderKeyRecord::deserialize(&sender.records[&name].serialize().unwrap()).unwrap();
         assert_eq!(reloaded.inner.states[0].iteration, 65);
-    })
+    });
+}
+
+#[test]
+fn root_key_and_chain_key_zeroize() {
+    use zeroize::Zeroize;
+
+    let mut root = RootKey::new([0x42; 32]);
+    assert_eq!(root.key(), &[0x42; 32]);
+    root.zeroize();
+    assert_eq!(root.key(), &[0; 32]);
+
+    let mut chain = ChainKey::new([0x99; 32], 5);
+    assert_eq!(chain.key(), &[0x99; 32]);
+    chain.zeroize();
+    assert_eq!(chain.key(), &[0; 32]);
 }

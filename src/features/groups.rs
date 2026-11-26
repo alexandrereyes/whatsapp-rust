@@ -49,7 +49,7 @@ pub use wacore::iq::groups::{
 
 /// Error returned by group operations (metadata queries, participant and
 /// settings mutations, invites, profile pictures).
-#[derive(Debug, Error)]
+#[derive(Error)]
 #[non_exhaustive]
 pub enum GroupError {
     /// A `w:g2` IQ to the server failed (transport, timeout, server rejection).
@@ -74,7 +74,58 @@ pub enum GroupError {
     /// Catch-all for internal failures (LID/PN resolution, the protocol-message
     /// send path behind `update_member_label`, cache plumbing).
     #[error("{0}")]
-    Internal(#[from] anyhow::Error),
+    Internal(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+#[derive(thiserror::Error)]
+#[error("group query failed on a shared attempt: {0}")]
+struct SharedGroupQueryFailed(String);
+
+impl std::fmt::Debug for SharedGroupQueryFailed {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+#[derive(thiserror::Error)]
+pub(crate) enum GroupMetadataStoreError {
+    #[error("notification scope is no longer current")]
+    StaleScope,
+    #[error("corrupt group metadata for {jid}: {source}")]
+    Corrupt {
+        jid: Jid,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("Failed to serialize group metadata for {jid}: {source}")]
+    Serialize {
+        jid: Jid,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("Failed to persist group metadata for {jid}: {source}")]
+    Persist {
+        jid: Jid,
+        #[source]
+        source: wacore::store::error::StoreError,
+    },
+    #[error("{0}")]
+    Store(#[from] wacore::store::error::StoreError),
+}
+
+impl std::fmt::Debug for GroupMetadataStoreError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::fmt::Debug for GroupError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 /// Outcome of adding group members and optionally sharing consumer-provided
@@ -797,7 +848,7 @@ impl GroupMetadata {
     ///     },
     ///     _ => {}, // The hierarchy is extensible.
     /// }
-    /// # Ok::<(), whatsapp_rust::anyhow::Error>(())
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn hierarchy(&self) -> GroupHierarchy {
         GroupHierarchy::from_metadata(self)
@@ -1012,9 +1063,9 @@ impl FailureKind {
         match self {
             Self::TimedOut => GroupError::Iq(IqError::Timeout),
             Self::TransportUnavailable => GroupError::Iq(IqError::NotConnected),
-            Self::Other => GroupError::Internal(anyhow::anyhow!(
-                "group query failed on a shared attempt: {message}"
-            )),
+            Self::Other => {
+                GroupError::Internal(Box::new(SharedGroupQueryFailed(message.to_owned())))
+            }
         }
     }
 }
@@ -1231,6 +1282,32 @@ impl GroupMetadataGuard<'_> {
         self.client.get_group_cache().get(self.jid).await
     }
 
+    pub(crate) async fn current_or_persisted(
+        &self,
+    ) -> Result<Option<Arc<GroupRoutingInfo>>, GroupMetadataStoreError> {
+        if let Some(info) = self.client.get_group_cache().get(self.jid).await {
+            return Ok(Some(info));
+        }
+        let jid_str = self.jid.to_string();
+        let backend = self.client.persistence_manager.backend();
+        match backend.get_group_metadata(&jid_str).await {
+            Ok(Some(blob)) => {
+                let mut info: GroupRoutingInfo = serde_json::from_slice(&blob).map_err(|e| {
+                    GroupMetadataStoreError::Corrupt {
+                        jid: self.jid.clone(),
+                        source: e,
+                    }
+                })?;
+                Groups::new(self.client)
+                    .fill_group_info_pns(&mut info)
+                    .await;
+                Ok(Some(Arc::new(info)))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     async fn cache(&self, info: Arc<GroupRoutingInfo>) {
         self.client
             .get_group_cache()
@@ -1241,54 +1318,57 @@ impl GroupMetadataGuard<'_> {
     pub(crate) async fn rotate_sender_key_on_participant_remove(
         &self,
         users: &[&str],
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), crate::client::SenderKeyResetError> {
         self.client
             .rotate_sender_key_on_participant_remove_locked(self.jid, users)
             .await
     }
 
-    pub(crate) async fn force_rotate_own_sender_key(&self) -> anyhow::Result<()> {
+    pub(crate) async fn force_rotate_own_sender_key(
+        &self,
+    ) -> Result<(), crate::client::SenderKeyResetError> {
         self.client
             .force_rotate_own_sender_key_locked(self.jid)
             .await
     }
 
     pub(crate) async fn publish(&self, info: Arc<GroupRoutingInfo>) {
-        self.publish_scoped(info, None).await;
+        if let Err(error) = self.publish_scoped(info, None).await {
+            log::warn!("Failed to publish group metadata for {}: {error}", self.jid);
+        }
     }
 
     pub(crate) async fn publish_scoped(
         &self,
         info: Arc<GroupRoutingInfo>,
         scope: Option<crate::client::NotificationScope<'_>>,
-    ) {
+    ) -> Result<(), GroupMetadataStoreError> {
         if scope.is_some_and(|scope| !scope.is_current(self.client)) {
-            return;
+            return Err(GroupMetadataStoreError::StaleScope);
         }
         let jid = self.jid.to_string();
-        match serde_json::to_vec(info.as_ref()) {
-            Ok(blob) => {
-                if let Err(error) = self
-                    .client
-                    .persistence_manager
-                    .backend()
-                    .put_group_metadata(&jid, &blob)
-                    .await
-                {
-                    log::warn!("Failed to persist group metadata for {}: {error}", self.jid);
-                }
+        let blob = serde_json::to_vec(info.as_ref()).map_err(|error| {
+            GroupMetadataStoreError::Serialize {
+                jid: self.jid.clone(),
+                source: error,
             }
-            Err(error) => {
-                log::warn!(
-                    "Failed to serialize group metadata for {}: {error}",
-                    self.jid
-                );
-            }
-        }
+        })?;
+
+        let res = self
+            .client
+            .persistence_manager
+            .backend()
+            .put_group_metadata(&jid, &blob)
+            .await;
 
         // Once storage starts, finish cache publication under the same lock.
         // Retirement cannot undo a storage commit.
         self.cache(info).await;
+
+        res.map_err(|error| GroupMetadataStoreError::Persist {
+            jid: self.jid.clone(),
+            source: error,
+        })
     }
 
     /// Drop this group's snapshot, in memory and on disk.
@@ -1795,7 +1875,8 @@ impl<'a> Groups<'a> {
                 let entry = self
                     .client
                     .get_lid_pn_entry(&participant.jid)
-                    .await?
+                    .await
+                    .map_err(|e| GroupError::Internal(Box::new(e)))?
                     .ok_or_else(|| {
                         GroupError::InvalidRequest(format!(
                             "missing phone number mapping for LID {}",
@@ -2614,13 +2695,23 @@ impl<'a> Groups<'a> {
             match scope {
                 ParticipantRemovalScope::Group => {
                     let metadata = self.client.lock_group_metadata(jid).await;
-                    if let Some(info) = metadata.current().await {
-                        let mut info = Arc::unwrap_or_clone(info);
-                        info.remove_participants(&accepted);
-                        metadata.publish(Arc::new(info)).await;
-                    } else {
-                        // Cache expired: can't patch in place, so drop the now-stale blob.
-                        metadata.invalidate().await;
+                    match metadata.current_or_persisted().await {
+                        Ok(Some(info)) => {
+                            let mut info = Arc::unwrap_or_clone(info);
+                            info.remove_participants(&accepted);
+                            metadata.publish(Arc::new(info)).await;
+                        }
+                        Ok(None) => {
+                            log::debug!(
+                                target: "Client/Group",
+                                "Group metadata not cached or persisted for {}: skipping in-place removal",
+                                jid.observe()
+                            );
+                        }
+                        Err(e) => {
+                            log::warn!("Failed to read group metadata for removal: {e}");
+                            metadata.invalidate().await;
+                        }
                     }
                 }
                 ParticipantRemovalScope::LinkedGroups => {
@@ -3219,7 +3310,8 @@ impl<'a> Groups<'a> {
                     ..Default::default()
                 },
             )
-            .await?;
+            .await
+            .map_err(|e| GroupError::Internal(Box::new(e)))?;
         Ok(message_id)
     }
 
@@ -3464,16 +3556,20 @@ mod tests {
             proto
         };
         let group: Jid = "120363000000000001@g.us".parse().unwrap();
+        let mut newest = source.clone();
+        newest.key.as_option_mut().unwrap().id = Some("SYNTHETIC-NEWEST-ID".into());
+        newest.message_timestamp = Some(1_700_000_005);
         let selected = select_group_history_messages(
             &group,
-            &[source],
+            &[source, newest],
             1_700_000_010,
             GroupHistoryLimits {
-                max_messages: 1,
+                max_messages: 2,
                 time_window_seconds: 60,
             },
         )
         .unwrap();
+        assert_eq!(selected.oldest_timestamp, 1_700_000_000);
         let compressed = compress_group_history(selected.messages).expect("compress history");
         let mut decoder = flate2::read::ZlibDecoder::new(compressed.as_slice());
         let mut protobuf = Vec::new();
@@ -3482,7 +3578,17 @@ mod tests {
             .expect("decompress history");
         let decoded = waproto::codec::group_history_decode(&protobuf).expect("decode protobuf");
 
-        assert_eq!(decoded.messages.len(), 1);
+        assert_eq!(decoded.messages.len(), 2);
+        assert_eq!(decoded.messages[0].message_timestamp, Some(1_700_000_005));
+        assert_eq!(decoded.messages[1].message_timestamp, Some(1_700_000_000));
+        // Web reverses the bundle before inserting history into the chat.
+        let receiver_timestamps: Vec<_> = decoded
+            .messages
+            .iter()
+            .rev()
+            .map(|message| message.message_timestamp.unwrap())
+            .collect();
+        assert_eq!(receiver_timestamps, [1_700_000_000, 1_700_000_005]);
         assert_eq!(decoded.messages[0].starred, None);
         assert!(decoded.messages[0].message_add_ons.is_empty());
         assert_eq!(
@@ -3490,7 +3596,7 @@ mod tests {
                 .key
                 .as_option()
                 .and_then(|key| key.id.as_deref()),
-            Some("SYNTHETIC-HISTORY-ID")
+            Some("SYNTHETIC-NEWEST-ID")
         );
     }
 

@@ -8,8 +8,8 @@ pub mod bench_retry;
 #[cfg(feature = "bench-harness")]
 pub use app_state::prefetch_bench::{PrefetchCompletionGate, PrefetchHarness};
 pub(crate) use app_state::{
-    AppStateDispatchOutcome, AppStateDownloads, BatchedSyncOutcome, BatchedSyncRequest,
-    CriticalSyncPlan, SyncScope, SyncSettles, fingerprint_id, redact_jid,
+    AppStateDispatchOutcome, AppStateDownloads, AppStateSyncFailure, BatchedSyncOutcome,
+    BatchedSyncRequest, CriticalSyncPlan, SyncScope, SyncSettles, fingerprint_id, redact_jid,
 };
 #[cfg(test)]
 pub(crate) use app_state::{SyncHolder, batched_sync_outcome_tests::batch_result};
@@ -28,6 +28,7 @@ mod group_notifications;
 pub mod interceptor;
 mod iq_ops;
 mod lid_pn;
+pub use lid_pn::{MappingLearningError, MappingStoreError};
 mod lifecycle;
 pub(crate) mod member_index;
 mod messaging;
@@ -37,8 +38,11 @@ mod notification_scope;
 pub(crate) use notification_scope::NotificationScope;
 pub(crate) mod offline_resume;
 mod sender_keys;
+pub(crate) use sender_keys::SenderKeyResetError;
 mod session_state;
 mod sessions;
+pub(crate) use sessions::SessionEnsureError;
+pub use sessions::StartupSyncError;
 pub(crate) mod subsystem;
 pub(crate) mod voip;
 use builder::{ClientAssembly, ClientExtensions};
@@ -51,7 +55,9 @@ pub use device_memo_stats::{DeviceMemoStats, GroupDevicesMemoStats, SkdmTargetsM
 use extension_lifecycle::LifecycleRegistration;
 #[cfg(feature = "client-lifecycle")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client-lifecycle")))]
-pub use extension_lifecycle::{ClientLifecycle, ConnectionScope, ConnectionScopeState};
+pub use extension_lifecycle::{
+    ClientLifecycle, ConnectionScope, ConnectionScopeState, LifecycleError,
+};
 pub use lifecycle::{
     ConflictKind, Connection, DeregistrationOutcome, DeregistrationSkipReason, DrainOutcome,
     LogoutReport, ProtocolTerminalReason, Reachability, RunCompletionReason, SecretFlushReport,
@@ -64,7 +70,6 @@ use crate::cache_store::TypedCache;
 use crate::handshake;
 use crate::lid_pn_cache::LidPnCache;
 use crate::pair;
-use anyhow::Result;
 use futures::FutureExt;
 #[cfg(test)]
 use std::borrow::Cow;
@@ -219,7 +224,7 @@ impl SentFrameTap {
     pub(crate) fn acquire(&self) {
         let incremented = self
             .forwarding
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 count.checked_add(1)
             })
             .is_ok();
@@ -297,6 +302,7 @@ impl wacore::socket::FrameTap for SentFrameTap {
 pub struct NodeFilter {
     tag: String,
     attrs: Vec<(String, Option<String>)>,
+    child: Option<&'static str>,
 }
 
 impl NodeFilter {
@@ -305,6 +311,7 @@ impl NodeFilter {
         Self {
             tag: tag.into(),
             attrs: Vec::new(),
+            child: None,
         }
     }
 
@@ -324,8 +331,16 @@ impl NodeFilter {
         self.attr("from", jid.to_string())
     }
 
+    pub(crate) fn with_child(mut self, tag: &'static str) -> Self {
+        self.child = Some(tag);
+        self
+    }
+
     fn matches(&self, node: &wacore_binary::NodeRef<'_>) -> bool {
         node.tag == self.tag.as_str()
+            && self
+                .child
+                .is_none_or(|tag| node.get_optional_child(tag).is_some())
             && self.attrs.iter().all(|(k, v)| match v {
                 Some(value) => node
                     .get_attr(k.as_str())
@@ -557,10 +572,8 @@ impl MessagePermitSemaphore {
 pub(crate) struct ChatLane {
     pub generation: u64,
     pub enqueue_lock: Arc<Mutex<()>>,
-    pub queue_tx: async_channel::Sender<Box<QueuedChatMessage>>,
+    pub queue_tx: crate::inbound_queue::ChatQueueSender,
     pub byte_budget: Arc<crate::inbound_queue::ByteBudget>,
-    pub global_budget: Arc<crate::inbound_queue::ByteBudget>,
-    pub work: Arc<crate::flush_scope::FlushScope>,
     /// Held by the lane's worker for as long as it runs; a replacement
     /// worker takes it before its first message. Why it is shared across
     /// lane generations is explained at `create_chat_lane`.
@@ -572,22 +585,24 @@ impl ChatLane {
     /// Give it bounded turns; never wait for capacity on the IQ-serving reader.
     pub(crate) async fn enqueue_scoped(
         &self,
+        budgets: &crate::inbound_queue::QueueBudgets,
+        enqueue: &async_lock::MutexGuard<'_, ()>,
         mut node: Arc<wacore_binary::OwnedNodeRef>,
         mut shutdown: wacore::runtime::ShutdownSignal,
         runtime: &dyn Runtime,
-        mut offline: Option<Box<offline_resume::OfflinePendingGuard>>,
+        mut offline: Option<offline_resume::OfflinePendingGuard>,
     ) -> Result<(), async_channel::TrySendError<QueuedChatMessage>> {
         let mut turns = crate::inbound_queue::SATURATION_RETRY_TURNS;
         loop {
-            let queued = match self.try_enqueue_scoped(node, shutdown, offline) {
+            let queued = match self.try_enqueue_scoped(budgets, enqueue, node, shutdown, offline) {
                 Err(async_channel::TrySendError::Full(queued)) => queued,
                 result => return result,
             };
-            if turns == 0 || queued.shutdown.is_fired() || self.work.is_closed() {
+            if turns == 0 || queued.shutdown.is_fired() || budgets.work.is_closed() {
                 return Err(async_channel::TrySendError::Full(queued));
             }
             crate::inbound_queue::yield_for_capacity(runtime).await;
-            if queued.shutdown.is_fired() || self.work.is_closed() {
+            if queued.shutdown.is_fired() || budgets.work.is_closed() {
                 return Err(async_channel::TrySendError::Full(queued));
             }
             turns -= 1;
@@ -601,17 +616,34 @@ impl ChatLane {
     #[cfg(test)]
     pub(crate) fn try_enqueue(
         &self,
+        budgets: &crate::inbound_queue::QueueBudgets,
         node: Arc<wacore_binary::OwnedNodeRef>,
     ) -> Result<(), async_channel::TrySendError<QueuedChatMessage>> {
-        self.try_enqueue_scoped(node, wacore::runtime::ShutdownSignal::never(), None)
+        let enqueue = self
+            .enqueue_lock
+            .try_lock()
+            .expect("exclusive test enqueue");
+        self.try_enqueue_scoped(
+            budgets,
+            &enqueue,
+            node,
+            wacore::runtime::ShutdownSignal::never(),
+            None,
+        )
     }
 
     pub(crate) fn try_enqueue_scoped(
         &self,
+        budgets: &crate::inbound_queue::QueueBudgets,
+        enqueue: &async_lock::MutexGuard<'_, ()>,
         node: Arc<wacore_binary::OwnedNodeRef>,
         shutdown: wacore::runtime::ShutdownSignal,
-        offline: Option<Box<offline_resume::OfflinePendingGuard>>,
+        offline: Option<offline_resume::OfflinePendingGuard>,
     ) -> Result<(), async_channel::TrySendError<QueuedChatMessage>> {
+        assert!(std::ptr::eq(
+            async_lock::MutexGuard::source(enqueue),
+            self.enqueue_lock.as_ref()
+        ));
         let queued = QueuedChatMessage {
             node,
             shutdown,
@@ -619,40 +651,41 @@ impl ChatLane {
             work: None,
             offline,
         };
-        if self.queue_tx.is_closed() {
-            return Err(async_channel::TrySendError::Closed(queued));
-        }
-        if self.queue_tx.is_full() {
-            return Err(async_channel::TrySendError::Full(queued));
-        }
+        let queue_tx = match self.queue_tx.admit_sender() {
+            Ok(sender) => sender,
+            Err(crate::inbound_queue::ChatQueueAdmitError::Closed) => {
+                return Err(async_channel::TrySendError::Closed(queued));
+            }
+            Err(crate::inbound_queue::ChatQueueAdmitError::Full) => {
+                return Err(async_channel::TrySendError::Full(queued));
+            }
+        };
         // Refuse closed admission before compacting/parsing a possibly large
         // node. A successful guard also covers that work if close races here.
-        let Some(work) = self.work.try_track() else {
+        let Some(work) = budgets.work.try_track() else {
             return Err(async_channel::TrySendError::Full(queued));
         };
         let Some(retained) = crate::inbound_queue::retain_node(
             &queued.node,
-            &self.global_budget,
+            &budgets.chat,
             &self.byte_budget,
             Arc::clone(&self.enqueue_lock),
         ) else {
             return Err(async_channel::TrySendError::Full(queued));
         };
         let original = queued.node;
-        self.queue_tx
-            .try_send(Box::new(QueuedChatMessage {
+        queue_tx
+            .try_send(QueuedChatMessage {
                 node: Arc::new(retained),
                 work: Some(work),
                 ..queued
-            }))
+            })
             .map_err(|error| match error {
-                async_channel::TrySendError::Full(queued) => {
-                    let mut queued = *queued;
+                async_channel::TrySendError::Full(mut queued) => {
                     queued.node = original;
                     async_channel::TrySendError::Full(queued)
                 }
-                async_channel::TrySendError::Closed(queued) => {
-                    let mut queued = *queued;
+                async_channel::TrySendError::Closed(mut queued) => {
                     queued.node = original;
                     async_channel::TrySendError::Closed(queued)
                 }
@@ -665,9 +698,7 @@ pub(crate) struct QueuedChatMessage {
     pub node: Arc<wacore_binary::OwnedNodeRef>,
     pub lane_liveness: Arc<Mutex<()>>,
     pub work: Option<crate::flush_scope::FlushGuard>,
-    /// This message's claim on the offline resume's gate, boxed so a queued
-    /// item pays one word for it; see `OfflinePendingGuard`.
-    pub offline: Option<Box<offline_resume::OfflinePendingGuard>>,
+    pub offline: Option<offline_resume::OfflinePendingGuard>,
 }
 
 const APP_STATE_RETRY_MAX_ATTEMPTS: u32 = 6;
@@ -711,9 +742,9 @@ pub struct MemoryReport {
     /// cache it indexes, and rebuilt from warm-up each process.
     pub lid_pn_contact_hash_entries: CollectionStats,
     /// PN → LID pairs this process has durably persisted, the dedup that lets
-    /// the learn path skip a re-persist. Bytes are the table alone (both
-    /// strings are the entry's). One entry per persisted contact for the
-    /// process lifetime.
+    /// the learn path skip a re-persist. With the default cache, marker bytes
+    /// are included in the mapping entries. Other cache configurations
+    /// report the separate marker table here.
     pub lid_pn_persisted_entries: CollectionStats,
     pub recent_messages: CollectionStats,
     pub sender_key_device_cache: CollectionStats,
@@ -1391,11 +1422,13 @@ pub enum ClientError {
     NotLoggedIn,
     #[error("IQ request failed: {0}")]
     Iq(#[from] crate::request::IqError),
+    #[error("connection changed before peer recovery send")]
+    StaleConnectionGeneration,
     /// Last-resort catch-all for internal failures threaded through `?` that do
     /// not (yet) have a dedicated variant. Formatting retains known typed
     /// diagnostics; `source()` preserves the complete error for downcast.
     #[error("internal client error: {}", wacore::diagnostics::ErrorSummary(.0.as_ref()))]
-    Internal(#[from] anyhow::Error),
+    Internal(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl std::fmt::Debug for ClientError {
@@ -1406,6 +1439,7 @@ impl std::fmt::Debug for ClientError {
             Self::Socket(e) => f.debug_tuple("Socket").field(e).finish(),
             Self::EncryptSend(e) => f.debug_tuple("EncryptSend").field(e).finish(),
             Self::Iq(e) => f.debug_tuple("Iq").field(e).finish(),
+            Self::StaleConnectionGeneration => f.write_str("StaleConnectionGeneration"),
             Self::Internal(e) => f
                 .debug_tuple("Internal")
                 .field(&wacore::diagnostics::ErrorSummary(e.as_ref()))
@@ -1473,10 +1507,10 @@ pub enum ConnectError {
     },
     /// The app version could not be resolved.
     #[error("failed to resolve app version")]
-    Version(#[source] anyhow::Error),
+    Version(#[source] wacore::error::BoxedErrorSource<crate::version::VersionError>),
     /// The transport factory could not open a connection.
     #[error("failed to open transport")]
-    Transport(#[source] anyhow::Error),
+    Transport(#[source] wacore::net::TransportError),
     /// The noise handshake failed after the transport was up.
     #[error("{0}")]
     Handshake(#[from] handshake::HandshakeError),
@@ -1498,7 +1532,7 @@ pub enum SignalMaintenanceError {
     CorruptKey(String),
     /// The storage backend failed a read, write or flush.
     #[error("signal storage failure: {0}")]
-    Storage(#[source] anyhow::Error),
+    Storage(#[source] wacore::store::signal_cache::SignalCacheFlushError),
     /// The rotation IQ was rejected by the server or never reached it.
     #[error("IQ request failed: {0}")]
     Iq(#[from] crate::request::IqError),
@@ -1515,6 +1549,26 @@ pub enum SignalMaintenanceError {
     /// there would persist ratchet advances whose messages have no durable row.
     #[error("client dropping while inbound drain is active; skipping Signal flush")]
     DrainShuttingDown,
+    /// Signal maintenance cannot run inside an inbound durability hook.
+    #[error(
+        "Signal maintenance cannot run inside an inbound durability hook; retry from a control task"
+    )]
+    InInboundDurabilityHook,
+    /// The connection or processing permit generation changed during maintenance.
+    #[error("connection or processing permit changed during Signal maintenance")]
+    ConnectionChanged,
+}
+
+impl From<wacore::store::signal_cache::SignalCacheFlushError> for SignalMaintenanceError {
+    fn from(error: wacore::store::signal_cache::SignalCacheFlushError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+impl From<wacore::store::error::StoreError> for SignalMaintenanceError {
+    fn from(error: wacore::store::error::StoreError) -> Self {
+        Self::Storage(error.into())
+    }
 }
 
 impl ConnectError {
@@ -1964,6 +2018,11 @@ pub(crate) struct ClientCore {
     pub(crate) event_bus: wacore::types::events::CoreEventBus,
 }
 
+pub(crate) struct CatalogOwnerToken {
+    pub generation: u64,
+    pub value: Arc<str>,
+}
+
 /// A single WhatsApp session: the connection, the Signal state, and every
 /// protocol operation built on top of them.
 ///
@@ -2296,6 +2355,10 @@ pub struct Client {
     /// so the run loop's reconnect backoff can watch it without the spurious
     /// wakes that would collapse the delay it exists to serve.
     pub(crate) pause_state_notifier: event_listener::Event,
+    /// Fired by [`Client::reconnect_immediately`], and by nothing else, so a
+    /// run loop already parked in its reconnect backoff honours the request
+    /// instead of serving the rest of a delay of up to the 900s cap.
+    pub(crate) immediate_reconnect_notifier: event_listener::Event,
     /// Bumped by every [`Client::pause`]. A connection attempt reads it once at
     /// the start and is refused if it has moved, so an attempt that spanned a
     /// pause is never published — even when a [`Client::resume`] landed while it
@@ -2333,6 +2396,7 @@ pub struct Client {
     /// pay for this cell and nothing else; what it holds, and why, is on
     /// `crate::pdo::SnapshotRecoveryState`.
     pub(crate) snapshot_recovery: std::sync::OnceLock<Box<crate::pdo::SnapshotRecoveryState>>,
+    pub(crate) catalog_owner_token: std::sync::OnceLock<Box<Mutex<Option<CatalogOwnerToken>>>>,
     pub(crate) initial_keys_synced_notifier: Arc<event_listener::Event>,
     pub(crate) initial_app_state_keys_received: AtomicBool,
 
@@ -2897,9 +2961,18 @@ fn message_ack_source_node(
     } else {
         &info.source.sender
     };
-    let mut builder = NodeBuilder::new("message")
-        .attr("id", &info.id)
-        .attr("from", from);
+    let mut builder = NodeBuilder::new(if info.is_status_stanza {
+        "status"
+    } else {
+        "message"
+    })
+    .attr("id", &info.id)
+    .attr("from", from);
+    if info.is_status_stanza
+        && let Some(kind) = &info.r#type
+    {
+        builder = builder.attr("type", kind.as_str());
+    }
     if let Some(recipient) = recipient.or(info.source.recipient.as_ref()) {
         builder = builder.attr("recipient", recipient);
     }

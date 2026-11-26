@@ -63,6 +63,30 @@ fn bench_oneof_view_encode(bencher: divan::Bencher) {
     bencher.bench(|| black_box(black_box(&message).encode_to_vec()));
 }
 
+#[divan::bench]
+fn bench_clone_message_media(bencher: divan::Bencher) {
+    let mut context = wa::ContextInfo::default();
+    context.quoted_message = Some(wa::Message::default().with_conversation("quoted")).into();
+    let mut image = wa::message::ImageMessage::default()
+        .with_caption("Synthetic image")
+        .with_jpeg_thumbnail(vec![0x5a; 1024]);
+    image.context_info = Some(context).into();
+    let mut message = wa::Message::default();
+    message.image_message = Some(image).into();
+    bencher.bench(|| black_box(black_box(&message).clone()));
+}
+
+#[divan::bench]
+fn bench_clone_message_text_reply(bencher: divan::Bencher) {
+    let mut context = wa::ContextInfo::default();
+    context.quoted_message = Some(wa::Message::default().with_conversation("quoted")).into();
+    let mut text = wa::message::ExtendedTextMessage::default().with_text("Synthetic reply");
+    text.context_info = Some(context).into();
+    let mut message = wa::Message::default();
+    message.extended_text_message = Some(text).into();
+    bencher.bench(|| black_box(black_box(&message).clone()));
+}
+
 #[divan::bench(args = ["known", "future_first", "future_last"])]
 fn bench_oneof_owned_decode(bencher: divan::Bencher, shape: &str) {
     use buffa::Message as _;
@@ -149,20 +173,35 @@ fn bench_encode_and_pad(bencher: divan::Bencher) {
         .bench_refs(|msg| black_box(MessageUtils::encode_and_pad(black_box(msg))));
 }
 
+/// Unpads per measured iteration in `bench_unpad_message_ref`.
+///
+/// CodSpeed's simulation runs one iteration, and one unpad is a few dozen
+/// instructions: a single call was ~95% simulated cache misses, whose count
+/// follows the runner CPU and moved the row by up to a third.
+const UNPAD_BATCH: usize = 4096;
+
 /// Unpad of a received plaintext: runs once per decrypted message.
 #[divan::bench]
 fn bench_unpad_message_ref(bencher: divan::Bencher) {
     bencher
+        .counter(divan::counter::ItemsCount::new(UNPAD_BATCH))
         .with_inputs(|| {
             use buffa::Message as _;
-            MessageUtils::pad_message_v2(text_message().encode_to_vec())
+            // A fixed v2 pad: `pad_message_v2` draws 1..=16 bytes at random,
+            // and unpad's cost depends on that length.
+            const PAD: u8 = 16;
+            let mut padded = text_message().encode_to_vec();
+            padded.resize(padded.len() + usize::from(PAD), PAD);
+            padded
         })
         .bench_refs(|padded| {
-            black_box(
-                MessageUtils::unpad_message_ref(black_box(padded), 2)
-                    .unwrap()
-                    .len(),
-            )
+            for _ in 0..UNPAD_BATCH {
+                black_box(
+                    MessageUtils::unpad_message_ref(black_box(&*padded), 2)
+                        .unwrap()
+                        .len(),
+                );
+            }
         });
 }
 

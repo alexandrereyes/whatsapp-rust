@@ -5,8 +5,6 @@
 //! collisions when prekeys are consumed non-sequentially from the store.
 
 use crate::client::Client;
-use anyhow;
-use anyhow::Context as _;
 use futures::FutureExt as _;
 use log;
 
@@ -15,9 +13,10 @@ use std::sync::atomic::Ordering;
 use wacore::iq::prekeys::{
     DigestKeyBundleSpec, PreKeyCountSpec, PreKeyFetchReason, PreKeyFetchSpec, PreKeyUploadSpec,
 };
-use wacore::libsignal::protocol::{KeyPair, PublicKey};
+use wacore::libsignal::protocol::{IdentityKey, KeyPair, PreKeyBundle, PublicKey};
 use wacore::libsignal::store::record_helpers::encode_pre_key_record_to;
 use wacore::store::commands::DeviceCommand;
+use wacore::store::traits::PackedPreKeys;
 use wacore_binary::Jid;
 
 pub use wacore::prekeys::PreKeyUtils;
@@ -27,6 +26,202 @@ pub use wacore::prekeys::PreKeyUtils;
 pub(crate) const DEFAULT_WANTED_PRE_KEY_COUNT: usize = 812;
 
 const MIN_PRE_KEY_COUNT: usize = 5;
+
+pub(crate) const ADV_BOOTSTRAP_CONCURRENCY: usize = 8;
+
+#[derive(thiserror::Error)]
+pub(crate) enum AdvPrimaryBundleError {
+    #[error("primary identity unavailable for ADV verification")]
+    Missing,
+    #[error("could not authenticate primary bundle: {0}")]
+    Invalid(#[source] PrimaryIdentityError),
+}
+
+impl std::fmt::Debug for AdvPrimaryBundleError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+pub(crate) enum AdvIdentityQueryError {
+    Iq(Box<crate::request::IqError>),
+    Bundle(Box<AdvPrimaryBundleError>),
+}
+
+impl std::fmt::Debug for AdvIdentityQueryError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::fmt::Display for AdvIdentityQueryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Iq(error) => std::fmt::Display::fmt(error, f),
+            Self::Bundle(error) => std::fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+impl std::error::Error for AdvIdentityQueryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Iq(error) => Some(error.as_ref()),
+            Self::Bundle(error) => Some(error.as_ref()),
+        }
+    }
+}
+
+impl From<crate::request::IqError> for AdvIdentityQueryError {
+    fn from(error: crate::request::IqError) -> Self {
+        Self::Iq(Box::new(error))
+    }
+}
+
+impl From<AdvPrimaryBundleError> for AdvIdentityQueryError {
+    fn from(error: AdvPrimaryBundleError) -> Self {
+        Self::Bundle(Box::new(error))
+    }
+}
+
+#[derive(thiserror::Error)]
+pub(crate) enum PrimaryIdentityError {
+    #[error("{0}")]
+    Signal(#[from] wacore::libsignal::protocol::SignalProtocolError),
+    #[error("invalid primary signed prekey signature length")]
+    InvalidSignatureLength,
+    #[error("invalid primary signed prekey signature")]
+    InvalidSignature,
+}
+
+impl std::fmt::Debug for PrimaryIdentityError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+#[derive(thiserror::Error)]
+pub(crate) enum CachedAdvIdentityError {
+    #[error("{0}")]
+    Store(#[source] wacore::error::BoxedErrorSource<wacore::store::error::StoreError>),
+    #[error("invalid stored primary identity")]
+    InvalidStored,
+    #[error("invalid paired primary identity")]
+    InvalidPaired,
+}
+
+impl std::fmt::Debug for CachedAdvIdentityError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl From<wacore::store::error::StoreError> for CachedAdvIdentityError {
+    fn from(error: wacore::store::error::StoreError) -> Self {
+        Self::Store(wacore::error::BoxedErrorSource::new(error))
+    }
+}
+
+/// Failure while allocating, persisting or uploading prekeys.
+pub struct PreKeyUploadError(Box<PreKeyUploadErrorKind>);
+
+impl PreKeyUploadError {
+    pub fn new(kind: PreKeyUploadErrorKind) -> Self {
+        Self(Box::new(kind))
+    }
+
+    pub fn kind(&self) -> &PreKeyUploadErrorKind {
+        &self.0
+    }
+
+    pub fn into_kind(self) -> PreKeyUploadErrorKind {
+        *self.0
+    }
+}
+
+impl std::fmt::Display for PreKeyUploadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&*self.0, f)
+    }
+}
+
+impl std::fmt::Debug for PreKeyUploadError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)?;
+        let mut source = std::error::Error::source(&*self.0).and_then(|error| error.source());
+        for _ in 0..16 {
+            let Some(error) = source else { break };
+            write!(f, ": {error}")?;
+            source = error.source();
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for PreKeyUploadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.0)
+    }
+}
+
+/// The operation that prevented a prekey upload.
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum PreKeyUploadErrorKind {
+    #[error("{0}")]
+    Store(#[source] wacore::store::error::StoreError),
+    #[error("{0}")]
+    Signal(#[source] wacore::libsignal::protocol::SignalProtocolError),
+    #[error("{0}")]
+    Curve(#[source] wacore::libsignal::core::CurveError),
+    #[error("{0}")]
+    Decode(#[source] buffa::DecodeError),
+    #[error("{0}")]
+    Iq(#[source] crate::request::IqError),
+    #[error("failed to flush prekey watermarks: {0}")]
+    FlushWatermarks(#[source] wacore::store::error::StoreError),
+    #[error("failed to flush prekey watermark after mark: {0}")]
+    FlushMarkedWatermark(#[source] wacore::store::error::StoreError),
+    #[error("failed to flush abandon watermark: {0}")]
+    FlushAbandonWatermark(#[source] wacore::store::error::StoreError),
+    #[error("no prekey available to upload")]
+    NoPrekey,
+    #[error("no decodable prekey available to upload")]
+    NoDecodablePrekey,
+    #[error("record missing public key")]
+    MissingPublicKey,
+    #[error("Connection lost during pre-key upload retry")]
+    ConnectionLost,
+}
+
+impl std::fmt::Debug for PreKeyUploadErrorKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+macro_rules! prekey_upload_error_from {
+    ($($source:ty => $variant:ident),+ $(,)?) => {
+        $(impl From<$source> for PreKeyUploadError {
+            fn from(error: $source) -> Self {
+                Self::new(PreKeyUploadErrorKind::$variant(error))
+            }
+        })+
+    };
+}
+
+prekey_upload_error_from!(
+    wacore::store::error::StoreError => Store,
+    wacore::libsignal::protocol::SignalProtocolError => Signal,
+    wacore::libsignal::core::CurveError => Curve,
+    buffa::DecodeError => Decode,
+    crate::request::IqError => Iq,
+);
 
 /// Separate from Signal locks: a slow cold lookup must not block a warm
 /// companion waiting for offline-processing admission. Only active flights
@@ -40,12 +235,78 @@ impl Default for AdvBootstrapRegistry {
     fn default() -> Self {
         Self {
             flights: Default::default(),
-            queries: async_lock::Semaphore::new(8),
+            queries: async_lock::Semaphore::new(ADV_BOOTSTRAP_CONCURRENCY),
         }
     }
 }
 
-type AdvBootstrapResult = Result<[u8; 32], Arc<anyhow::Error>>;
+#[derive(thiserror::Error)]
+pub(crate) enum AdvBootstrapError {
+    #[error("connection changed during ADV bootstrap")]
+    ScopeChanged,
+    #[error("connection closed during ADV bootstrap")]
+    ConnectionClosed,
+    #[error("ADV persistence admission closed")]
+    AdmissionClosed,
+    #[error("client ownership unavailable during bootstrap")]
+    ClientOwnershipUnavailable,
+    #[error("bootstrap identity worker stopped")]
+    WorkerStopped,
+    #[error("ADV persistence worker stopped")]
+    PersistenceWorkerStopped,
+    #[error("{0}")]
+    Cached(#[from] CachedAdvIdentityError),
+    #[error("{0}")]
+    Query(#[from] AdvIdentityQueryError),
+    #[error("{0}")]
+    Persistence(#[source] crate::usync::AdvIdentityPersistenceError),
+    #[error("{0}")]
+    Conflict(#[from] crate::usync::DeviceListIdentityConflict),
+    #[error("{0}")]
+    Shared(#[source] Arc<AdvBootstrapError>),
+}
+
+impl std::fmt::Debug for AdvBootstrapError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl From<crate::usync::AdvIdentityPersistenceError> for AdvBootstrapError {
+    fn from(error: crate::usync::AdvIdentityPersistenceError) -> Self {
+        match error {
+            crate::usync::AdvIdentityPersistenceError::Conflict(c) => Self::Conflict(c),
+            crate::usync::AdvIdentityPersistenceError::Account(
+                crate::usync::DeviceListIdentityError::Conflict(c),
+            ) => Self::Conflict(c),
+            e => Self::Persistence(e),
+        }
+    }
+}
+
+impl From<crate::usync::DeviceListIdentityError> for AdvBootstrapError {
+    fn from(error: crate::usync::DeviceListIdentityError) -> Self {
+        match error {
+            crate::usync::DeviceListIdentityError::Cached(e) => Self::Cached(e),
+            crate::usync::DeviceListIdentityError::Conflict(e) => Self::Conflict(e),
+        }
+    }
+}
+
+impl From<crate::usync::AdvBootstrapPersistenceError> for AdvBootstrapError {
+    fn from(error: crate::usync::AdvBootstrapPersistenceError) -> Self {
+        match error {
+            crate::usync::AdvBootstrapPersistenceError::ClientOwnershipUnavailable => {
+                Self::ClientOwnershipUnavailable
+            }
+            crate::usync::AdvBootstrapPersistenceError::WorkerStopped => Self::WorkerStopped,
+            crate::usync::AdvBootstrapPersistenceError::Persistence(e) => e.into(),
+        }
+    }
+}
+
+type AdvBootstrapResult = Result<[u8; 32], Arc<AdvBootstrapError>>;
 
 struct AdvBootstrapFlight {
     result: std::sync::Mutex<Option<AdvBootstrapResult>>,
@@ -79,7 +340,7 @@ impl Drop for AdvBootstrapLease {
 impl AdvBootstrapRegistry {
     /// Lower bound for owned heap: registry, retained map capacity, keys and
     /// registered flights. Runtime/channel waiter allocations and the opaque
-    /// allocation behind an anyhow error are deliberately not estimated.
+    /// allocation behind an error are deliberately not estimated.
     pub(crate) fn retained_bytes(&self) -> usize {
         use wacore::stats::HeapSize;
         let flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
@@ -126,29 +387,11 @@ impl AdvBootstrapRegistry {
     }
 }
 
-#[derive(Debug)]
-struct SharedAdvBootstrapError(Arc<anyhow::Error>);
-
 /// Keep trust conflicts downcastable for per-contact group rejection; share other error sources.
-fn shared_adv_bootstrap_error(error: Arc<anyhow::Error>) -> anyhow::Error {
-    use crate::usync::DeviceListIdentityConflict;
-    match error.downcast_ref::<DeviceListIdentityConflict>() {
-        Some(DeviceListIdentityConflict::Alias) => DeviceListIdentityConflict::Alias.into(),
-        Some(DeviceListIdentityConflict::Primary) => DeviceListIdentityConflict::Primary.into(),
-        Some(DeviceListIdentityConflict::Bootstrap) => DeviceListIdentityConflict::Bootstrap.into(),
-        None => anyhow::Error::new(SharedAdvBootstrapError(error)),
-    }
-}
-
-impl std::fmt::Display for SharedAdvBootstrapError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self.0.as_ref(), f)
-    }
-}
-
-impl std::error::Error for SharedAdvBootstrapError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.0.as_ref().as_ref())
+fn shared_adv_bootstrap_error(error: Arc<AdvBootstrapError>) -> AdvBootstrapError {
+    match error.as_ref() {
+        AdvBootstrapError::Conflict(conflict) => AdvBootstrapError::Conflict(*conflict),
+        _ => AdvBootstrapError::Shared(error),
     }
 }
 
@@ -157,11 +400,10 @@ fn ensure_adv_bootstrap_scope(
     generation: &portable_atomic::AtomicU64,
     expected: u64,
     shutdown: &wacore::runtime::ShutdownSignal,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !shutdown.is_fired() && generation.load(Ordering::Acquire) == expected,
-        "connection changed during ADV bootstrap"
-    );
+) -> Result<(), AdvBootstrapError> {
+    if shutdown.is_fired() || generation.load(Ordering::Acquire) != expected {
+        return Err(AdvBootstrapError::ScopeChanged);
+    }
     Ok(())
 }
 
@@ -207,6 +449,10 @@ struct PreKeyUploadPlan {
     new_next: u32,
 }
 
+fn prekey_watermarks_need_recovery(first: u32, next: u32) -> bool {
+    first == 0 || first > next
+}
+
 /// Compute the upload window and generation range from the two watermarks.
 ///
 /// `first_unupload == 0` is the unset/legacy state: the window starts fresh at
@@ -241,7 +487,7 @@ fn plan_prekey_upload(
         }
     };
 
-    if first == 0 || first > next_eff {
+    if prekey_watermarks_need_recovery(first_unupload, next) {
         return fresh_window(start_prekey_id(next, max_store_id) as u64);
     }
     // Cap leftovers at the target: surplus stays in the window for next time
@@ -280,21 +526,67 @@ fn clamp_wanted_pre_key_count(n: usize) -> usize {
     n.clamp(MIN_PRE_KEY_COUNT, MAX_PRE_KEY_UPLOAD_BATCH)
 }
 
-fn authenticated_primary_identity(
-    bundle: &wacore::libsignal::protocol::PreKeyBundle,
-) -> anyhow::Result<wacore::libsignal::protocol::IdentityKey> {
+pub(crate) fn authenticated_primary_identity(
+    bundle: &PreKeyBundle,
+) -> Result<IdentityKey, PrimaryIdentityError> {
     let identity = *bundle.identity_key()?;
     let signature: &[u8; 64] = bundle
         .signed_pre_key_signature()?
         .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid primary signed prekey signature length"))?;
+        .map_err(|_| PrimaryIdentityError::InvalidSignatureLength)?;
     if !identity
         .public_key()
         .verify_signature(&bundle.signed_pre_key_public()?.serialize(), signature)
     {
-        anyhow::bail!("invalid primary signed prekey signature");
+        return Err(PrimaryIdentityError::InvalidSignature);
     }
     Ok(identity)
+}
+
+fn authenticate_cold_primary_bundles(
+    outcome: &mut wacore::prekeys::PreKeyFetchOutcome,
+    companions: &[Jid],
+    primaries: &[Jid],
+    mut authenticate: impl FnMut(&PreKeyBundle) -> Result<IdentityKey, PrimaryIdentityError>,
+) -> Result<(), PrimaryIdentityError> {
+    // Validate every primary before publication. The fetch owns its immutable
+    // bundles, so publishing can read their keys without repeating crypto.
+    for primary in primaries {
+        if let Some(bundle) = outcome.bundles.get(primary) {
+            authenticate(bundle)?;
+        }
+    }
+    // Do not let a companion certificate replace an omitted primary bundle.
+    for companion in companions {
+        let primary = wacore::types::jid::adv_account_jid(companion);
+        if !outcome.bundles.contains_key(&primary) {
+            outcome.bundles.remove(companion);
+        }
+    }
+    Ok(())
+}
+
+#[derive(thiserror::Error)]
+pub(crate) enum PreKeyFetchError {
+    #[error("{0}")]
+    Cached(#[from] CachedAdvIdentityError),
+    #[error("{0}")]
+    Iq(#[from] crate::request::IqError),
+    #[error("{0}")]
+    Primary(#[from] PrimaryIdentityError),
+    #[error("{0}")]
+    Signal(#[from] wacore::libsignal::protocol::SignalProtocolError),
+    #[error("{0}")]
+    Persistence(#[from] crate::usync::AdvBootstrapPersistenceError),
+    #[error("primary identity changed during companion bootstrap")]
+    PrimaryIdentityChanged,
+}
+
+impl std::fmt::Debug for PreKeyFetchError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 impl Client {
@@ -304,7 +596,10 @@ impl Client {
     }
 
     /// Read a fresh, signed primary key without publishing a trust change.
-    pub(crate) async fn fetch_adv_account_identity(&self, jid: &Jid) -> anyhow::Result<[u8; 32]> {
+    pub(crate) async fn fetch_adv_account_identity(
+        &self,
+        jid: &Jid,
+    ) -> Result<[u8; 32], AdvIdentityQueryError> {
         let primary = wacore::types::jid::adv_account_jid(jid);
         self.query_adv_account_identity(&primary, Some(PreKeyFetchReason::Identity))
             .await
@@ -317,17 +612,19 @@ impl Client {
         &'a self,
         primary: &'a Jid,
         reason: Option<PreKeyFetchReason>,
-    ) -> wacore::runtime::BoxFuture<'a, anyhow::Result<[u8; 32]>> {
+    ) -> wacore::runtime::BoxFuture<'a, Result<[u8; 32], AdvIdentityQueryError>> {
         Box::pin(async move {
             let spec = match reason {
                 Some(reason) => PreKeyFetchSpec::with_reason(vec![primary.clone()], reason),
                 None => PreKeyFetchSpec::new(vec![primary.clone()]),
             };
             let response = self.execute(spec).await?;
-            let bundle = response.bundles.get(primary).ok_or_else(|| {
-                anyhow::anyhow!("primary identity unavailable for ADV verification")
-            })?;
-            Ok(*authenticated_primary_identity(bundle)?
+            let bundle = response
+                .bundles
+                .get(primary)
+                .ok_or(AdvPrimaryBundleError::Missing)?;
+            Ok(*authenticated_primary_identity(bundle)
+                .map_err(AdvPrimaryBundleError::Invalid)?
                 .public_key()
                 .public_key_bytes())
         })
@@ -338,7 +635,7 @@ impl Client {
         &self,
         jids: &[Jid],
         reason: Option<PreKeyFetchReason>,
-    ) -> Result<wacore::prekeys::PreKeyFetchOutcome, anyhow::Error> {
+    ) -> Result<wacore::prekeys::PreKeyFetchOutcome, PreKeyFetchError> {
         let bootstrap_epoch = self.signal_cache.identity_continuity.primary_snapshot();
         let account_identities = self.collect_account_identities(jids).await?;
         let mut primary_snapshots = Vec::new();
@@ -375,17 +672,12 @@ impl Client {
         let spec = spec.with_account_identities(account_identities);
 
         let mut outcome = self.execute(spec).await?;
-        // A self-contained companion certificate does not replace the requested
-        // primary trust anchor. An omitted primary must not leave a session
-        // authenticated only by a sender-selected account key.
-        for companion in &cold_companions {
-            let primary = wacore::types::jid::adv_account_jid(companion);
-            if let Some(bundle) = outcome.bundles.get(&primary) {
-                authenticated_primary_identity(bundle)?;
-            } else {
-                outcome.bundles.remove(companion);
-            }
-        }
+        authenticate_cold_primary_bundles(
+            &mut outcome,
+            &cold_companions,
+            &bootstrap_primaries,
+            authenticated_primary_identity,
+        )?;
         // Remember every cold account anchor before returning companions, even
         // when device 0 was explicitly requested: fanout validates bundles
         // before installing any primary session. The caller may already own
@@ -393,7 +685,7 @@ impl Client {
         // reacquiring sessions, and checks known reciprocal account aliases.
         for jid in &bootstrap_primaries {
             if let Some(bundle) = outcome.bundles.get(jid) {
-                let identity = authenticated_primary_identity(bundle)?;
+                let identity = bundle.identity_key()?;
                 if !self
                     .persist_adv_bootstrap_identity_in_epoch(
                         jid,
@@ -402,7 +694,7 @@ impl Client {
                     )
                     .await?
                 {
-                    anyhow::bail!("primary identity changed during companion bootstrap");
+                    return Err(PreKeyFetchError::PrimaryIdentityChanged);
                 }
             }
         }
@@ -427,7 +719,7 @@ impl Client {
     pub(crate) async fn cached_adv_account_identity(
         &self,
         jid: &Jid,
-    ) -> anyhow::Result<Option<[u8; 32]>> {
+    ) -> Result<Option<[u8; 32]>, CachedAdvIdentityError> {
         use wacore::types::jid::JidExt;
         let primary = wacore::types::jid::adv_account_jid(jid);
         let backend = self.persistence_manager.backend();
@@ -436,9 +728,12 @@ impl Client {
             .get_identity(&primary.to_protocol_address(), &*backend)
             .await?
         {
-            return Ok(Some(identity.as_ref().try_into().map_err(|_| {
-                anyhow::anyhow!("invalid stored primary identity")
-            })?));
+            return Ok(Some(
+                identity
+                    .as_ref()
+                    .try_into()
+                    .map_err(|_| CachedAdvIdentityError::InvalidStored)?,
+            ));
         }
         let snapshot = self.persistence_manager.get_device_snapshot();
         let is_self = [snapshot.pn.as_ref(), snapshot.lid.as_ref()]
@@ -451,9 +746,10 @@ impl Client {
                 .as_ref()
                 .and_then(|account| account.account_signature_key.as_deref())
         {
-            return Ok(Some(key.try_into().map_err(|_| {
-                anyhow::anyhow!("invalid paired primary identity")
-            })?));
+            return Ok(Some(
+                key.try_into()
+                    .map_err(|_| CachedAdvIdentityError::InvalidPaired)?,
+            ));
         }
         Ok(None)
     }
@@ -461,7 +757,10 @@ impl Client {
     /// Establish the primary identity before trusting any companion metadata.
     /// First contact uses the primary's signed prekey, just as a direct primary
     /// session does. Device-list blobs never rotate an already stored identity.
-    pub(crate) async fn ensure_adv_account_identity(&self, jid: &Jid) -> anyhow::Result<[u8; 32]> {
+    pub(crate) async fn ensure_adv_account_identity(
+        &self,
+        jid: &Jid,
+    ) -> Result<[u8; 32], AdvBootstrapError> {
         use wacore::types::jid::JidExt;
         let generation = self.connection_generation.load(Ordering::Acquire);
         let shutdown = self.connection_shutdown_signal();
@@ -522,7 +821,7 @@ impl Client {
         };
         futures::select_biased! {
             _ = wacore::runtime::wait_for_shutdown(&shutdown).fuse() => {
-                anyhow::bail!("connection closed during ADV bootstrap")
+                Err(AdvBootstrapError::ConnectionClosed)
             },
             result = Box::pin(bootstrap).fuse() => result,
         }
@@ -535,7 +834,7 @@ impl Client {
         primary: &Jid,
         generation: u64,
         shutdown: &wacore::runtime::ShutdownSignal,
-    ) -> anyhow::Result<[u8; 32]> {
+    ) -> Result<[u8; 32], AdvBootstrapError> {
         use wacore::types::jid::JidExt;
         let query = self.adv_bootstrap().queries.acquire().await;
         ensure_adv_bootstrap_scope(&self.connection_generation, generation, shutdown)?;
@@ -565,12 +864,12 @@ impl Client {
             .inbound_queues()
             .work
             .try_track()
-            .ok_or_else(|| anyhow::anyhow!("ADV persistence admission closed"))?;
+            .ok_or(AdvBootstrapError::AdmissionClosed)?;
         let client = self
             .self_weak
             .get()
             .and_then(|weak| weak.upgrade())
-            .ok_or_else(|| anyhow::anyhow!("client ownership unavailable during bootstrap"))?;
+            .ok_or(AdvBootstrapError::ClientOwnershipUnavailable)?;
         let current_generation = self.connection_generation.clone();
         let shutdown = shutdown.clone();
         let primary_owned = primary.clone();
@@ -587,10 +886,11 @@ impl Client {
                     .persist_adv_bootstrap_identity_inner(&primary_owned, &key, epoch)
                     .await?;
                 ensure_adv_bootstrap_scope(&current_generation, generation, &shutdown)?;
-                anyhow::ensure!(
-                    accepted,
-                    crate::usync::DeviceListIdentityConflict::Bootstrap
-                );
+                if !accepted {
+                    return Err(AdvBootstrapError::Conflict(
+                        crate::usync::DeviceListIdentityConflict::Bootstrap,
+                    ));
+                }
                 Ok(key)
             }
             .await;
@@ -598,7 +898,7 @@ impl Client {
         }));
         receive
             .await
-            .map_err(|_| anyhow::anyhow!("ADV persistence worker stopped"))?
+            .map_err(|_| AdvBootstrapError::PersistenceWorkerStopped)?
     }
 
     /// Load, for each companion JID, its account (device 0) identity key from the
@@ -607,7 +907,7 @@ impl Client {
     async fn collect_account_identities(
         &self,
         jids: &[Jid],
-    ) -> anyhow::Result<std::collections::HashMap<Jid, [u8; 32]>> {
+    ) -> Result<std::collections::HashMap<Jid, [u8; 32]>, CachedAdvIdentityError> {
         use futures::{StreamExt, TryStreamExt};
         let companions: Vec<Jid> = jids.iter().filter(|j| j.device != 0).cloned().collect();
         futures::stream::iter(companions)
@@ -649,7 +949,7 @@ impl Client {
             err(Debug)
         )
     )]
-    pub(crate) async fn upload_pre_keys_at_login(&self) -> Result<(), anyhow::Error> {
+    pub(crate) async fn upload_pre_keys_at_login(&self) -> Result<(), PreKeyUploadError> {
         let has_prekeys = self
             .persistence_manager
             .get_device_snapshot()
@@ -693,16 +993,13 @@ impl Client {
         &self,
         force: bool,
         wanted: Option<usize>,
-    ) -> Result<(), anyhow::Error> {
+    ) -> Result<(), PreKeyUploadError> {
         // Decision is should_upload_pre_keys(force, count), but a forced upload short-circuits
         // and skips the server-count IQ entirely: WA Web's handlePreKeyLow uploads
         // unconditionally, so a stale or transiently-failing count must never block or delay
         // the replenish. Only a non-forced caller queries the count and applies the guard.
         if !force {
-            let server_count = self
-                .get_server_pre_key_count()
-                .await
-                .map_err(|e| anyhow::anyhow!(e))?;
+            let server_count = self.get_server_pre_key_count().await?;
 
             if !should_upload_pre_keys(force, server_count) {
                 log::debug!("Server has {server_count} pre-keys, no upload needed.");
@@ -736,10 +1033,17 @@ impl Client {
     )]
     pub(crate) async fn get_or_gen_single_pre_key(
         &self,
-    ) -> Result<(u32, PublicKey), anyhow::Error> {
+    ) -> Result<(u32, PublicKey), PreKeyUploadError> {
         let device_snapshot = self.persistence_manager.get_device_snapshot();
         let backend = device_snapshot.backend.clone();
-        let max_id = backend.get_max_prekey_id().await?;
+        let max_id = if prekey_watermarks_need_recovery(
+            device_snapshot.first_unupload_pre_key_id,
+            device_snapshot.next_pre_key_id,
+        ) {
+            backend.get_max_prekey_id().await?
+        } else {
+            0
+        };
         let plan = plan_prekey_upload(
             device_snapshot.first_unupload_pre_key_id,
             device_snapshot.next_pre_key_id,
@@ -812,10 +1116,9 @@ impl Client {
         // Same durability pairing as the batch path: the stored key is
         // durable, so its watermarks must not ride the lazy saver. A failed
         // flush fails the allocation; the retry dance recovers later.
-        self.persistence_manager
-            .flush()
-            .await
-            .context("failed to flush prekey watermarks")?;
+        self.persistence_manager.flush().await.map_err(|error| {
+            PreKeyUploadError::new(PreKeyUploadErrorKind::FlushWatermarks(error))
+        })?;
         Ok((id, key_pair.public_key))
     }
 
@@ -829,7 +1132,7 @@ impl Client {
         &self,
         _guard: &async_lock::MutexGuard<'_, ()>,
         id: u32,
-    ) -> Result<(), anyhow::Error> {
+    ) -> Result<(), PreKeyUploadError> {
         let device_snapshot = self.persistence_manager.get_device_snapshot();
         if device_snapshot.first_unupload_pre_key_id != id {
             return Ok(());
@@ -852,10 +1155,9 @@ impl Client {
                 first_unupload_pre_key_id: next_first,
             })
             .await;
-        self.persistence_manager
-            .flush()
-            .await
-            .context("failed to flush prekey watermark after mark")?;
+        self.persistence_manager.flush().await.map_err(|error| {
+            PreKeyUploadError::new(PreKeyUploadErrorKind::FlushMarkedWatermark(error))
+        })?;
         Ok(())
     }
 
@@ -871,12 +1173,15 @@ impl Client {
             err(Debug)
         )
     )]
-    async fn upload_pre_keys_inner(&self) -> Result<(), anyhow::Error> {
+    async fn upload_pre_keys_inner(&self) -> Result<(), PreKeyUploadError> {
         let wanted = self.wanted_pre_key_count.load(Ordering::Relaxed);
         self.upload_pre_keys_inner_with_count(wanted).await
     }
 
-    async fn upload_pre_keys_inner_with_count(&self, wanted: usize) -> Result<(), anyhow::Error> {
+    async fn upload_pre_keys_inner_with_count(
+        &self,
+        wanted: usize,
+    ) -> Result<(), PreKeyUploadError> {
         self.upload_pre_keys_pass(true, wanted).await
     }
 
@@ -889,7 +1194,7 @@ impl Client {
         &self,
         allow_collapse_retry: bool,
         configured: usize,
-    ) -> Result<(), anyhow::Error> {
+    ) -> Result<(), PreKeyUploadError> {
         // INVARIANT: every caller holds `prekey_upload_lock` (login, prekey-low
         // notification, refresh, digest repair), serializing the watermark math
         // with the retry-receipt single-key path.
@@ -903,7 +1208,14 @@ impl Client {
 
         // WA Web getOrGenPreKeys: re-offer the leftover generated-but-unuploaded
         // window first and only generate enough new keys to reach the target.
-        let max_id = backend.get_max_prekey_id().await?;
+        let max_id = if prekey_watermarks_need_recovery(
+            device_snapshot.first_unupload_pre_key_id,
+            device_snapshot.next_pre_key_id,
+        ) {
+            backend.get_max_prekey_id().await?
+        } else {
+            0
+        };
         if device_snapshot.first_unupload_pre_key_id == 0 {
             log::info!(
                 "Initialising prekey upload window (legacy counter = {}, MAX(key_id) = {})",
@@ -926,7 +1238,7 @@ impl Client {
         if plan.gen_count > 0 {
             let gen_start = plan.gen_start;
             let gen_count = plan.gen_count as usize;
-            // Per-key X25519 generation and prost encoding are CPU-bound, and the
+            // Per-key X25519 generation and protobuf encoding are CPU-bound, and the
             // batch size is caller-configurable, so offload the whole batch to keep
             // the async executor responsive. Records are encoded into one contiguous
             // buffer with zero-copy Bytes slices instead of an alloc per record.
@@ -943,31 +1255,47 @@ impl Client {
                 // on the tighter 24-bit id cap.
                 const MAX_RECORD_LEN: usize = 74;
                 let mut pubkeys = Vec::with_capacity(gen_count);
-                let mut offsets = Vec::with_capacity(gen_count);
+                let mut ends = Vec::with_capacity(gen_count);
                 let mut buf = Vec::with_capacity(gen_count * MAX_RECORD_LEN);
-                for i in 0..gen_count {
+                let mut record = waproto::whatsapp::PreKeyRecordStructure::default();
+                const KEY_BATCH: usize = 8;
+                let mut encode = |i: usize, key_pair: KeyPair| {
                     let pre_key_id = gen_start + i as u32;
-                    let key_pair = KeyPair::generate(&mut rng);
-                    let start = buf.len();
-                    encode_pre_key_record_to(pre_key_id, &key_pair, &mut buf);
-                    offsets.push((pre_key_id, start..buf.len()));
+                    record.id = Some(pre_key_id);
+                    let public = record.public_key.get_or_insert_default();
+                    public.clear();
+                    public.extend_from_slice(key_pair.public_key.public_key_bytes());
+                    let private = record.private_key.get_or_insert_default();
+                    private.clear();
+                    private.extend_from_slice(key_pair.private_key.serialize());
+                    waproto::codec::pre_key_record_encode_into(&record, &mut buf);
+                    // MAX_PRE_KEY_UPLOAD_BATCH * MAX_RECORD_LEN fits in u32.
+                    ends.push(buf.len() as u32);
                     pubkeys.push((pre_key_id, key_pair.public_key));
+                };
+                let full = gen_count / KEY_BATCH * KEY_BATCH;
+                for start in (0..full).step_by(KEY_BATCH) {
+                    for (i, pair) in KeyPair::generate_batch::<KEY_BATCH>(&mut rng)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        encode(start + i, pair);
+                    }
                 }
-                let shared = bytes::Bytes::from(buf);
-                let encoded_batch: Vec<(u32, bytes::Bytes)> = offsets
-                    .into_iter()
-                    .map(|(id, range)| (id, shared.slice(range)))
-                    .collect();
-                (encoded_batch, pubkeys)
+                for i in full..gen_count {
+                    encode(i, KeyPair::generate(&mut rng));
+                }
+                PackedPreKeys::new(gen_start, bytes::Bytes::from(buf), ends)
+                    .map(|encoded| (encoded, pubkeys))
             })
-            .await;
+            .await?;
 
             // Persist the freshly generated prekeys before uploading them so they are
             // already available for local decryption if the server starts sending
             // pkmsg traffic immediately after accepting the upload.
             // Propagate errors — uploading a key we can't store locally would cause
             // decryption failures when the server hands it out.
-            backend.store_prekeys_batch(&encoded_batch, false).await?;
+            backend.store_packed_prekeys(encoded_batch, false).await?;
             fresh_pre_keys = generated;
         }
 
@@ -986,10 +1314,9 @@ impl Client {
         // pre-generation watermarks and orphan the stored window. A failed
         // flush aborts the pass: proceeding would upload keys whose
         // accounting is not durable, the exact state this barrier prevents.
-        self.persistence_manager
-            .flush()
-            .await
-            .context("failed to flush prekey watermarks")?;
+        self.persistence_manager.flush().await.map_err(|error| {
+            PreKeyUploadError::new(PreKeyUploadErrorKind::FlushWatermarks(error))
+        })?;
 
         // Only the leftover (already-stored) window keys are read back and decoded;
         // the fresh ones are already in `fresh_pre_keys`. On the common connect path
@@ -1021,10 +1348,12 @@ impl Client {
                 );
                 return Box::pin(self.upload_pre_keys_pass(false, configured)).await;
             }
-            anyhow::bail!("no prekey available to upload");
+            return Err(PreKeyUploadError::new(PreKeyUploadErrorKind::NoPrekey));
         }
 
-        let pre_key_pairs = {
+        let pre_key_pairs = if leftover_rows.is_empty() {
+            fresh_pre_keys
+        } else {
             let mut pairs: Vec<(u32, PublicKey)> =
                 Vec::with_capacity(leftover_rows.len() + fresh_pre_keys.len());
             // Leftover keys live only in the store, so decode them in full — the same
@@ -1033,12 +1362,12 @@ impl Client {
             // decode entirely; their public keys never left memory.
             for (id, record) in &leftover_rows {
                 let public_key = waproto::codec::pre_key_record_decode(&record[..])
-                    .map_err(anyhow::Error::from)
+                    .map_err(PreKeyUploadError::from)
                     .and_then(|s| {
-                        let raw = s
-                            .public_key
-                            .ok_or_else(|| anyhow::anyhow!("record missing public key"))?;
-                        PublicKey::from_djb_public_key_bytes(&raw).map_err(anyhow::Error::from)
+                        let raw = s.public_key.ok_or_else(|| {
+                            PreKeyUploadError::new(PreKeyUploadErrorKind::MissingPublicKey)
+                        })?;
+                        PublicKey::from_djb_public_key_bytes(&raw).map_err(PreKeyUploadError::from)
                     });
                 match public_key {
                     Ok(public_key) => pairs.push((*id, public_key)),
@@ -1048,11 +1377,13 @@ impl Client {
             // Fresh ids exceed every leftover id and were generated in ascending
             // order, so appending keeps `pairs` sorted (last_id reads the tail).
             pairs.extend(fresh_pre_keys);
-            if pairs.is_empty() {
-                anyhow::bail!("no decodable prekey available to upload");
-            }
             pairs
         };
+        if pre_key_pairs.is_empty() {
+            return Err(PreKeyUploadError::new(
+                PreKeyUploadErrorKind::NoDecodablePrekey,
+            ));
+        }
         let last_id = pre_key_pairs
             .last()
             .map(|(id, _)| *id)
@@ -1085,10 +1416,9 @@ impl Client {
         // crash after a failed IQ would otherwise reload FIRST=window_start
         // and re-offer ids that may already be in the server pool. A failed
         // flush aborts instead of sending with non-durable abandonment.
-        self.persistence_manager
-            .flush()
-            .await
-            .context("failed to flush abandon watermark")?;
+        self.persistence_manager.flush().await.map_err(|error| {
+            PreKeyUploadError::new(PreKeyUploadErrorKind::FlushAbandonWatermark(error))
+        })?;
 
         self.execute(spec).await?;
 
@@ -1133,7 +1463,7 @@ impl Client {
     pub(crate) async fn upload_pre_keys_with_retry(
         &self,
         force: bool,
-    ) -> Result<(), anyhow::Error> {
+    ) -> Result<(), PreKeyUploadError> {
         self.upload_pre_keys_with_retry_count(force, None).await
     }
 
@@ -1151,7 +1481,7 @@ impl Client {
         &self,
         force: bool,
         wanted: Option<usize>,
-    ) -> Result<(), anyhow::Error> {
+    ) -> Result<(), PreKeyUploadError> {
         let mut delay_a: u64 = 1;
         let mut delay_b: u64 = 2;
         const MAX_DELAY_SECS: u64 = 610;
@@ -1176,8 +1506,8 @@ impl Client {
                     // Bail if disconnected during retry wait
                     if !self.is_logged_in() {
                         wacore::telemetry::prekey_upload("fail");
-                        return Err(anyhow::anyhow!(
-                            "Connection lost during pre-key upload retry"
+                        return Err(PreKeyUploadError::new(
+                            PreKeyUploadErrorKind::ConnectionLost,
                         ));
                     }
 
@@ -1213,7 +1543,7 @@ impl Client {
             err(Debug)
         )
     )]
-    pub async fn refresh_pre_keys(&self) -> Result<(), anyhow::Error> {
+    pub async fn refresh_pre_keys(&self) -> Result<(), PreKeyUploadError> {
         let _guard = self.prekey_upload_lock.lock().await;
         self.upload_pre_keys_with_retry(true).await
     }
@@ -1231,7 +1561,7 @@ impl Client {
             err(Debug)
         )
     )]
-    pub async fn refresh_pre_keys_with_count(&self, count: usize) -> Result<(), anyhow::Error> {
+    pub async fn refresh_pre_keys_with_count(&self, count: usize) -> Result<(), PreKeyUploadError> {
         let _guard = self.prekey_upload_lock.lock().await;
         self.upload_pre_keys_with_retry_count(true, Some(count))
             .await
@@ -1247,7 +1577,7 @@ impl Client {
             err(Debug)
         )
     )]
-    pub async fn ensure_pre_keys(&self) -> Result<(), anyhow::Error> {
+    pub async fn ensure_pre_keys(&self) -> Result<(), PreKeyUploadError> {
         let _guard = self.prekey_upload_lock.lock().await;
         self.upload_pre_keys_with_retry(false).await
     }
@@ -1271,7 +1601,7 @@ impl Client {
             err(Debug)
         )
     )]
-    pub async fn validate_digest_key(&self) -> Result<(), anyhow::Error> {
+    pub async fn validate_digest_key(&self) -> Result<(), PreKeyUploadError> {
         // Hold the lock across the whole pass so the 404 re-upload can't race with
         // `upload_pre_keys_at_login`, `handle_prekey_low`, or `refresh_pre_keys` on
         // `next_pre_key_id` allocation.
@@ -1338,45 +1668,23 @@ impl Client {
             }
         };
 
-        // Build a lookup so we preserve the server-requested order.
-        // Dedupe the expected count since the server may send duplicate IDs.
-        let loaded_map: std::collections::HashMap<u32, bytes::Bytes> = loaded.into_iter().collect();
-        let unique_requested: std::collections::HashSet<&u32> =
-            response.prekey_ids.iter().collect();
-
-        if loaded_map.len() < unique_requested.len() {
-            log::warn!(
-                "digestKey: missing {} local prekeys, skipping",
-                unique_requested.len() - loaded_map.len()
-            );
-            return Ok(());
-        }
-
-        // Extract public keys directly from stored protobuf bytes without full decode
-        let mut prekey_pubkeys = Vec::with_capacity(response.prekey_ids.len());
-        for prekey_id in &response.prekey_ids {
-            let Some(record_bytes) = loaded_map.get(prekey_id) else {
-                log::warn!("digestKey: missing local prekey {}, skipping", prekey_id);
-                return Ok(());
-            };
-            match wacore::prekeys::extract_prekey_public_key(record_bytes) {
-                Some(pk) => prekey_pubkeys.push(pk),
-                None => {
-                    log::warn!(
-                        "digestKey: prekey {} has no public key, skipping",
-                        prekey_id
-                    );
-                    return Ok(());
-                }
-            }
-        }
-
-        let local_hash = wacore::prekeys::compute_key_bundle_digest(
+        let local_hash = match digest_prekey_records(
             identity_bytes,
             skey_pub_bytes,
             skey_sig_bytes,
-            &prekey_pubkeys,
-        );
+            &response.prekey_ids,
+            loaded,
+        ) {
+            Ok(hash) => hash,
+            Err(PrekeyDigestError::Missing(id)) => {
+                log::warn!("digestKey: missing local prekey {id}, skipping");
+                return Ok(());
+            }
+            Err(PrekeyDigestError::Invalid(id)) => {
+                log::warn!("digestKey: prekey {id} has no public key, skipping");
+                return Ok(());
+            }
+        };
 
         if local_hash.as_slice() != response.hash.as_slice() {
             log::warn!(
@@ -1392,9 +1700,103 @@ impl Client {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PrekeyDigestError {
+    Missing(u32),
+    Invalid(u32),
+}
+
+fn digest_prekey_records(
+    identity: &[u8],
+    signed: &[u8],
+    signature: &[u8],
+    requested: &[u32],
+    loaded: Vec<(u32, bytes::Bytes)>,
+) -> Result<[u8; 20], PrekeyDigestError> {
+    use wacore::prekeys::{extract_prekey_public_key, try_compute_key_bundle_digest};
+
+    if requested.len() == loaded.len()
+        && requested.windows(2).all(|pair| pair[0] < pair[1])
+        && requested
+            .iter()
+            .zip(&loaded)
+            .all(|(&id, (stored, _))| id == *stored)
+    {
+        return try_compute_key_bundle_digest(
+            identity,
+            signed,
+            signature,
+            loaded.iter().map(|(id, record)| {
+                extract_prekey_public_key(record).ok_or(PrekeyDigestError::Invalid(*id))
+            }),
+        );
+    }
+
+    let by_id: std::collections::HashMap<_, _> = loaded.into_iter().collect();
+    try_compute_key_bundle_digest(
+        identity,
+        signed,
+        signature,
+        requested.iter().map(|&id| {
+            let record = by_id.get(&id).ok_or(PrekeyDigestError::Missing(id))?;
+            extract_prekey_public_key(record).ok_or(PrekeyDigestError::Invalid(id))
+        }),
+    )
+}
+
+#[cfg(test)]
+mod digest_record_tests {
+    use super::*;
+    use bytes::Bytes;
+
+    fn record(value: u8) -> Bytes {
+        Bytes::from(vec![0x12, 2, 0x05, value])
+    }
+
+    #[test]
+    fn preserves_digest_order_and_duplicate_ids() {
+        for (requested, loaded, expected) in [
+            (vec![1, 2], vec![(1, record(1)), (2, record(2))], vec![1, 2]),
+            (vec![2, 1], vec![(1, record(1)), (2, record(2))], vec![2, 1]),
+            (vec![1, 1], vec![(1, record(1)), (1, record(2))], vec![2, 2]),
+        ] {
+            let public_keys: Vec<_> = expected.into_iter().map(|value| [0x05, value]).collect();
+            let keys: Vec<_> = public_keys.iter().map(|key| key.as_slice()).collect();
+            assert_eq!(
+                digest_prekey_records(b"identity", b"signed", b"sig", &requested, loaded)
+                    .unwrap()
+                    .as_slice(),
+                wacore::prekeys::compute_key_bundle_digest(b"identity", b"signed", b"sig", &keys)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_missing_and_malformed_records() {
+        assert_eq!(
+            digest_prekey_records(b"", b"", b"", &[1, 2], vec![(1, record(1))]),
+            Err(PrekeyDigestError::Missing(2))
+        );
+        assert_eq!(
+            digest_prekey_records(
+                b"",
+                b"",
+                b"",
+                &[1],
+                vec![(1, Bytes::from_static(&[0x12, 8]))]
+            ),
+            Err(PrekeyDigestError::Invalid(1))
+        );
+    }
+}
+
 #[cfg(test)]
 #[path = "prekeys/adv_bootstrap_tests.rs"]
 mod adv_bootstrap_tests;
+
+#[cfg(test)]
+#[path = "prekeys/cold_primary_tests.rs"]
+mod cold_primary_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1402,6 +1804,44 @@ mod tests {
         DEFAULT_WANTED_PRE_KEY_COUNT, MAX_PRE_KEY_UPLOAD_BATCH, MAX_PREKEY_ID, MIN_PRE_KEY_COUNT,
         clamp_wanted_pre_key_count, plan_prekey_upload, should_upload_pre_keys, start_prekey_id,
     };
+
+    #[test]
+    fn primary_query_exposes_the_concrete_iq_error() {
+        use std::error::Error as _;
+        let error = super::AdvIdentityQueryError::from(crate::request::IqError::NotConnected);
+        assert!(error.source().unwrap().is::<crate::request::IqError>());
+    }
+
+    #[tokio::test]
+    async fn cached_primary_identity_rejects_malformed_bytes() {
+        use wacore::types::jid::JidExt;
+        let client = crate::test_utils::create_test_client().await;
+        let user = wacore_binary::Jid::pn("15550000123");
+        client
+            .signal_cache
+            .put_identity(&user.to_protocol_address(), &[1, 2, 3])
+            .await;
+        assert!(matches!(
+            client.cached_adv_account_identity(&user).await,
+            Err(super::CachedAdvIdentityError::InvalidStored)
+        ));
+    }
+
+    #[test]
+    fn watermark_failure_preserves_backend_source() {
+        use std::error::Error as _;
+        let backend = wacore::store::error::StoreError::Database(Box::new(std::io::Error::other(
+            "prekey backend failure",
+        )));
+        let error =
+            super::PreKeyUploadError::new(super::PreKeyUploadErrorKind::FlushWatermarks(backend));
+        assert!(matches!(
+            error.kind(),
+            super::PreKeyUploadErrorKind::FlushWatermarks(_)
+        ));
+        assert!(format!("{error:?}").contains("prekey backend failure"));
+        assert!(error.source().and_then(|source| source.source()).is_some());
+    }
 
     #[tokio::test]
     async fn adv_bootstrap_authenticates_primary_prekeys_before_persisting_trust() {
@@ -1763,6 +2203,33 @@ mod tests {
 mod window_tests {
     use wacore::libsignal::protocol::PublicKey;
 
+    #[tokio::test]
+    async fn failed_watermark_flush_stops_prekey_upload() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let (mut backend, _) = ProbeBackend::new();
+        let fail_save = Arc::new(AtomicBool::new(false));
+        backend.fail_before_method = Some(("save", fail_save.clone()));
+        let (client, transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(backend)).await;
+        fail_save.store(true, Ordering::Release);
+        let _guard = client.prekey_upload_lock.lock().await;
+        let error = client
+            .upload_pre_keys_inner_with_count(5)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            super::PreKeyUploadErrorKind::FlushWatermarks(_)
+        ));
+        assert!(format!("{error:?}").contains("synthetic save failure"));
+        assert_eq!(transport.sent_count(), 0);
+    }
+
     fn snapshot(client: &crate::client::Client) -> (u32, u32) {
         let d = client.persistence_manager.get_device_snapshot();
         (d.next_pre_key_id, d.first_unupload_pre_key_id)
@@ -1975,6 +2442,29 @@ mod window_tests {
             next, 1,
             "NEXT collapses onto the wrapped head: window empty"
         );
+    }
+
+    #[tokio::test]
+    async fn single_prekey_reads_max_only_when_watermarks_need_recovery() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::{Arc, atomic::AtomicBool};
+        use wacore::store::commands::DeviceCommand;
+
+        let (mut backend, _) = ProbeBackend::new();
+        backend.fail_before_method = Some(("get_max_prekey_id", Arc::new(AtomicBool::new(true))));
+        let client = crate::test_utils::create_test_client_with_backend(Arc::new(backend)).await;
+        let _guard = client.prekey_upload_lock.lock().await;
+        assert!(client.get_or_gen_single_pre_key().await.is_err());
+
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetPreKeyWatermarks {
+                next_pre_key_id: 10,
+                first_unupload_pre_key_id: 10,
+            })
+            .await;
+        let (id, _) = client.get_or_gen_single_pre_key().await.expect("mint key");
+        assert_eq!(id, 10);
     }
 
     /// A consumed window head must not abandon the live keys behind it: the

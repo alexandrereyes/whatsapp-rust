@@ -7,7 +7,6 @@
 
 use crate::client::Client;
 use crate::types::message::EditAttribute;
-use anyhow::anyhow;
 use log::debug;
 use wacore::libsignal::protocol::SignalProtocolError;
 use wacore::send::{RecipientFanout, StanzaType};
@@ -42,8 +41,8 @@ pub(crate) use tctoken_lifecycle::is_own_identity;
 ///
 /// Wraps the shared [`ClientError`] (transport/connection/IQ) and surfaces the
 /// actionable send-time failure modes explicitly. `Internal` is the last-resort
-/// catch-all for crypto/encoding paths that still thread `anyhow` internally.
-#[derive(Debug, Error)]
+/// catch-all for internal encryption/encoding/resolution failures.
+#[derive(Error)]
 #[non_exhaustive]
 pub enum SendError {
     /// Invalid or incomplete target addressing, rejected before sending.
@@ -67,6 +66,15 @@ pub enum SendError {
     /// (e.g. a newsletter JID on the E2E path, an empty status recipient list).
     #[error("invalid send request: {0}")]
     InvalidRequest(String),
+    /// No requested status recipient resolved to an address.
+    #[error("{0}")]
+    StatusRecipients(#[from] wacore::send::StatusRecipientsError),
+    #[error("{0}")]
+    SenderKeyCache(
+        #[source] wacore::error::BoxedErrorSource<wacore::store::signal_cache::SenderKeyCacheError>,
+    ),
+    #[error("{0}")]
+    Store(#[source] wacore::error::BoxedErrorSource<wacore::store::error::StoreError>),
     /// A DM could not be encrypted for a single device of the recipient, so
     /// nothing was sent. Distinct from a transport failure: the connection is
     /// fine and the message id was never on the wire, so the useful retry is
@@ -80,54 +88,71 @@ pub enum SendError {
     /// immediate retry resolves them again rather than repeating the question.
     #[error("{0}")]
     PrimaryDeviceRejected(#[source] wacore::send::PrimaryDeviceRejected),
+    #[error("{0}")]
+    Reaction(#[from] wacore::reaction::ReactionError),
+    #[error("{0}")]
+    Addon(#[from] wacore::secret_enc_addon::AddonError),
+    #[error("{0}")]
+    SignalMaintenance(#[from] crate::client::SignalMaintenanceError),
     /// Catch-all for internal send failures (Signal encrypt, protobuf, group
     /// resolution) that have no dedicated variant yet. `Display` forwards to
     /// the inner error while `source()` still exposes it for downcast.
     #[error("{0}")]
-    Internal(#[from] anyhow::Error),
+    Internal(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
-impl SendError {
-    /// Map an `anyhow::Error` bubbled up from a helper that still threads
-    /// `anyhow` (e.g. `send_message_impl`, `require_pn`) into a typed
-    /// `SendError`, recovering the concrete [`ClientError`]. Without this the
-    /// blanket `#[from] anyhow::Error` would funnel a logged-out
-    /// `ClientError::NotLoggedIn` into the un-matchable `Internal` catch-all.
-    pub(crate) fn from_anyhow(err: anyhow::Error) -> Self {
-        // A validation deeper in the pipeline may already be a typed `SendError`
-        // (e.g. send_message_impl's newsletter/status guards); recover it so it
-        // stays matchable instead of collapsing into `Internal`.
-        let err = match err.downcast::<SendError>() {
-            Ok(send) => return send,
-            Err(other) => other,
-        };
-        // A DM that reached no device of its recipient is not an internal
-        // failure: the caller decides whether to refresh devices and retry, so
-        // it must be able to match on it instead of parsing a message.
-        let err = match err.downcast::<wacore::send::NoRecipientDeviceError>() {
-            Ok(no_recipient) => return SendError::NoRecipientDevice(no_recipient),
-            Err(other) => other,
-        };
-        // Same reasoning one layer down: the send never reached the wire, and
-        // the caller's answer is a device-refreshing retry rather than a resend.
-        let err = match err.downcast::<wacore::send::PrimaryDeviceRejected>() {
-            Ok(rejected) => return SendError::PrimaryDeviceRejected(rejected),
-            Err(other) => other,
-        };
-        // A group-metadata IQ in the send path (e.g. routing_info) bubbles up as
-        // `GroupError`; flatten it before the `ClientError` check so an IQ
-        // failure surfaces as `SendError::Iq`, not the `Internal` catch-all.
-        let err = match err.downcast::<GroupError>() {
-            Ok(group) => return group.into(),
-            Err(other) => other,
-        };
-        match err.downcast::<ClientError>() {
-            Ok(client) => client.into(),
-            Err(other) => match other.downcast::<IqError>() {
-                Ok(iq) => SendError::Iq(iq),
-                Err(other) => SendError::Internal(other),
-            },
-        }
+impl std::fmt::Debug for SendError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+#[derive(Error)]
+pub(crate) enum SendInternalError {
+    #[error("proven peer identity is missing")]
+    ProvenPeerIdentityMissing,
+    #[error("proven peer session is missing")]
+    ProvenPeerSessionMissing,
+    #[error("proven peer session has no current state")]
+    ProvenPeerSessionMissingState,
+    #[error("proven peer session has an invalid remote identity")]
+    ProvenPeerSessionInvalidIdentity,
+    #[error("proven peer session has no remote identity")]
+    ProvenPeerSessionMissingRemoteIdentity,
+    #[error("peer identity changed after proof validation")]
+    PeerIdentityChangedAfterProof,
+    #[error("LID not set, cannot send to group")]
+    MissingOwnLidForGroup,
+    #[error("connection changed while preparing group message")]
+    ConnectionChangedDuringGroupPrepare,
+    #[error("group-direct audience must contain user JIDs")]
+    InvalidGroupDirectAudience,
+    #[error("group-direct recipient is no longer a group member")]
+    GroupDirectRecipientNotMember,
+    #[error("group-direct audience became empty")]
+    EmptyGroupDirectAudience,
+    #[error("group-direct message lost its participant fanout")]
+    MissingGroupDirectFanout,
+    #[error("group history device resolution omitted a requested identity")]
+    HistoryDeviceResolutionIncomplete,
+    #[error("group repair could not encrypt for any missed device")]
+    GroupRepairNoEncryptedDevices,
+    #[cfg(test)]
+    #[error("injected app-state key-share preparation failure")]
+    AppStateKeySharePrepareFailed,
+}
+
+impl std::fmt::Debug for SendInternalError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl From<SendInternalError> for SendError {
+    fn from(error: SendInternalError) -> Self {
+        Self::Internal(Box::new(error))
     }
 }
 
@@ -141,17 +166,126 @@ impl From<ClientError> for SendError {
     }
 }
 
+impl From<wacore::send::DmStanzaError> for SendError {
+    fn from(error: wacore::send::DmStanzaError) -> Self {
+        match error {
+            wacore::send::DmStanzaError::NoRecipient(error) => Self::NoRecipientDevice(error),
+            other => Self::Internal(Box::new(other)),
+        }
+    }
+}
+
+impl From<wacore::store::signal_cache::SenderKeyCacheError> for SendError {
+    fn from(error: wacore::store::signal_cache::SenderKeyCacheError) -> Self {
+        Self::SenderKeyCache(wacore::error::BoxedErrorSource::new(error))
+    }
+}
+
+impl From<wacore::store::error::StoreError> for SendError {
+    fn from(error: wacore::store::error::StoreError) -> Self {
+        Self::Store(wacore::error::BoxedErrorSource::new(error))
+    }
+}
+
+impl From<wacore::send::GroupStanzaError> for SendError {
+    fn from(error: wacore::send::GroupStanzaError) -> Self {
+        Self::Internal(Box::new(error))
+    }
+}
+
+impl From<SignalProtocolError> for SendError {
+    fn from(error: SignalProtocolError) -> Self {
+        Self::Internal(Box::new(error))
+    }
+}
+
+impl From<wacore::send::PeerStanzaError> for SendError {
+    fn from(error: wacore::send::PeerStanzaError) -> Self {
+        Self::Internal(Box::new(error))
+    }
+}
+
+impl From<wacore::send::SessionSetupError> for SendError {
+    fn from(error: wacore::send::SessionSetupError) -> Self {
+        Self::Internal(Box::new(error))
+    }
+}
+
+impl From<wacore::send::DeviceIdentityError> for SendError {
+    fn from(error: wacore::send::DeviceIdentityError) -> Self {
+        Self::Internal(Box::new(error))
+    }
+}
+
+impl From<wacore::socket::EncryptSendError> for SendError {
+    fn from(error: wacore::socket::EncryptSendError) -> Self {
+        Self::Client(ClientError::EncryptSend(error))
+    }
+}
+
+impl From<wacore::send::PairwiseRetryError> for SendError {
+    fn from(error: wacore::send::PairwiseRetryError) -> Self {
+        Self::Internal(Box::new(error))
+    }
+}
+
+impl From<buffa::DecodeError> for SendError {
+    fn from(error: buffa::DecodeError) -> Self {
+        Self::Internal(Box::new(error))
+    }
+}
+
+impl From<crate::client::SessionEnsureError> for SendError {
+    fn from(error: crate::client::SessionEnsureError) -> Self {
+        match error {
+            crate::client::SessionEnsureError::PrimaryRejected(rejected) => {
+                Self::PrimaryDeviceRejected(rejected)
+            }
+            crate::client::SessionEnsureError::PreKeyFetch(
+                crate::prekeys::PreKeyFetchError::Iq(iq),
+            ) => Self::Iq(iq),
+            other => Self::Internal(Box::new(other)),
+        }
+    }
+}
+
+impl From<crate::usync::DeviceSyncError> for SendError {
+    fn from(error: crate::usync::DeviceSyncError) -> Self {
+        match error.into_iq() {
+            Ok(iq) => Self::Iq(iq),
+            Err(other) => Self::Internal(Box::new(other)),
+        }
+    }
+}
+
+impl From<crate::client::SenderKeyResetError> for SendError {
+    fn from(error: crate::client::SenderKeyResetError) -> Self {
+        match error {
+            crate::client::SenderKeyResetError::Store(store) => {
+                Self::Store(wacore::error::BoxedErrorSource::new(store))
+            }
+            other => Self::Internal(Box::new(other)),
+        }
+    }
+}
+
+impl From<crate::retry::RetryPrepareError> for SendError {
+    fn from(error: crate::retry::RetryPrepareError) -> Self {
+        Self::Internal(Box::new(error))
+    }
+}
+
 impl From<GroupError> for SendError {
     fn from(err: GroupError) -> Self {
         match err {
             GroupError::Iq(iq) => SendError::Iq(iq),
             GroupError::InvalidRequest(msg) => SendError::InvalidRequest(msg),
-            GroupError::Internal(e) => SendError::from_anyhow(e),
+            GroupError::Internal(e) => SendError::Internal(e),
             // Preserve domain errors without a dedicated send variant as typed
             // sources rather than flattening their Display text.
             group @ (GroupError::Mex(_)
             | GroupError::DescriptionConflict
-            | GroupError::EmptyPicture) => SendError::Internal(group.into()),
+            | GroupError::EmptyPicture) => SendError::Internal(Box::new(group)),
         }
     }
 }
@@ -182,13 +316,13 @@ pub(crate) fn same_group_user(
                 .is_some_and(|lid_user| left.is_lid() && lid_user == left.user))
 }
 
-fn require_history_device_coverage(requested: &[Jid], devices: &[Jid]) -> anyhow::Result<()> {
+fn require_history_device_coverage(requested: &[Jid], devices: &[Jid]) -> Result<(), SendError> {
     if requested.iter().any(|user| {
         !devices.iter().any(|device| {
             !device.is_hosted() && device.user == user.user && device.server == user.server
         })
     }) {
-        anyhow::bail!("group history device resolution omitted a requested identity");
+        return Err(SendInternalError::HistoryDeviceResolutionIncomplete.into());
     }
     Ok(())
 }
@@ -297,7 +431,7 @@ struct SendBranchOutput {
 }
 
 struct GroupBranchRequest<'a> {
-    to: Jid,
+    to: &'a Jid,
     message: &'a wa::Message,
     request_id: &'a str,
     edit: Option<EditAttribute>,
@@ -308,7 +442,7 @@ struct GroupBranchRequest<'a> {
 }
 
 struct DmBranchRequest<'a> {
-    to: Jid,
+    to: &'a Jid,
     message: &'a wa::Message,
     request_id: &'a str,
     sent_at: SendInstant,
@@ -321,7 +455,7 @@ struct DmBranchRequest<'a> {
 }
 
 struct GroupDirectBranchRequest<'a> {
-    to: Jid,
+    to: &'a Jid,
     message: &'a wa::Message,
     request_id: &'a str,
     recipients: &'a [Jid],
@@ -359,6 +493,15 @@ where
     F: Future,
 {
     Box::pin(future)
+}
+
+// Keep the large send state machine out of its callers under fat LTO.
+#[inline(never)]
+fn poll_send_pipeline<F: Future<Output = Result<Option<RecipientFanout>, SendError>>>(
+    future: std::pin::Pin<&mut F>,
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<F::Output> {
+    future.poll(cx)
 }
 
 /// Sort and deduplicate session lock keys into the one acquisition order.
@@ -458,9 +601,9 @@ pub struct SendOptions {
     /// Useful for resending a failed message with the same ID or idempotency.
     pub message_id: Option<crate::MessageId>,
     /// Extra XML child nodes on the message stanza. A node the send already
-    /// derives from the message content — `<biz>`, and `<bot>` on a DM — is
-    /// refused with [`SendError::InvalidRequest`] rather than stacked next to
-    /// the derived one, which the receiving client renders as nothing.
+    /// derives from the message content — `<biz>`, and `<bot>` on a DM payment
+    /// flow — is refused with [`SendError::InvalidRequest`] rather than stacked
+    /// next to the derived one, which the receiving client renders as nothing.
     pub extra_stanza_nodes: Vec<Node>,
     /// Ephemeral duration in seconds. Sets `contextInfo.expiration` on the
     /// message (WA Web `EProtoGenerator.js:183` parity).
@@ -914,7 +1057,7 @@ mod group_direct_tests {
         for recipients in [&[][..], &invalid_group_recipient[..]] {
             let result = client
                 .send_group_direct_branch(GroupDirectBranchRequest {
-                    to: group.clone(),
+                    to: &group,
                     message: &message,
                     request_id: "SYNTHETIC-ID",
                     recipients,
@@ -1256,7 +1399,7 @@ fn classify_interactive(im: &wa::message::InteractiveMessage) -> Option<BizCateg
 /// announces nothing (a storefront, or a payload with neither buttons nor any
 /// renderable envelope). Otherwise returns the assembled `<biz>` node. The
 /// caller is responsible for prepending `<bot biz_bot="1"/>` for DM-bound
-/// sends (see `build_extra_stanza_nodes`).
+/// payment flows (see `build_extra_stanza_nodes`).
 ///
 /// `now_unix_secs` is the current wall-clock time in unix seconds. Taking it
 /// as a parameter keeps the function pure and lets tests pin the resulting
@@ -1306,15 +1449,7 @@ fn extract_interactive_message(msg: &wa::Message) -> Option<&wa::message::Intera
     // disappearing-messages chat, viewOnce) must not hide the payload: without
     // the <biz> node the server accepts and acks the message but the phone
     // renders it as plain text with no buttons.
-    let mut base = msg.get_base_message();
-    loop {
-        let inner = base.get_base_message();
-        if std::ptr::eq(inner, base) {
-            break;
-        }
-        base = inner;
-    }
-    base.interactive_message.as_option()
+    msg.get_base_message().interactive_message.as_option()
 }
 
 /// Refuse a caller node that repeats one this send already derives.
@@ -1337,7 +1472,8 @@ fn reject_duplicate_extra_stanza_node(tag: &str, user_nodes: &[Node]) -> Result<
 
 /// Assemble the `extra_stanza_nodes` vector for a non-newsletter send.
 ///
-/// Order: `inferred_meta`, optional `<bot biz_bot="1"/>` (DM only), `<biz>`,
+/// Order: `inferred_meta`, optional `<bot biz_bot="1"/>` (payment flow in a
+/// DM only), `<biz>`,
 /// then any user-provided extra nodes. Pure so the caller stays trivial and
 /// the assembly logic is unit-testable.
 ///
@@ -1353,7 +1489,14 @@ fn build_extra_stanza_nodes(
     if inferred_meta.is_none() && biz.is_none() {
         return Ok(user_nodes);
     }
-    let bot_emitted = biz.is_some() && !to.is_group();
+    // Only the flat payment `<biz>` keeps the `<bot>`: since 2026-11 the phone
+    // silently drops a DM native-flow message (buttons, lists) that carries it,
+    // while the same stanza without it renders (oxidezap/whatsapp-rust#1881).
+    // WA Web's fanout builder never emits it either.
+    let bot_emitted = !to.is_group()
+        && biz
+            .as_ref()
+            .is_some_and(|node| node.attrs().optional_string("native_flow_name").is_some());
     if biz.is_some() {
         reject_duplicate_extra_stanza_node("biz", &user_nodes)?;
         if bot_emitted {
@@ -1373,6 +1516,23 @@ fn build_extra_stanza_nodes(
     Ok(nodes)
 }
 
+#[inline]
+fn chat_jid_key_string(remote_jid: &Jid) -> String {
+    if remote_jid.device == 0 {
+        remote_jid.to_string()
+    } else {
+        let mut buf = String::with_capacity(remote_jid.user.len() + 16);
+        wacore_binary::jid::push_jid_to_string(
+            &remote_jid.user,
+            remote_jid.server,
+            remote_jid.agent,
+            0,
+            &mut buf,
+        );
+        buf
+    }
+}
+
 fn build_revoke_message(
     remote_jid: &Jid,
     from_me: bool,
@@ -1385,7 +1545,7 @@ fn build_revoke_message(
             let mut proto_ = wa::message::ProtocolMessage::default();
             proto_.key = buffa::MessageField::some({
                 let mut proto = wa::MessageKey::default();
-                proto.remote_jid = Some(remote_jid.to_string());
+                proto.remote_jid = Some(chat_jid_key_string(remote_jid));
                 proto.from_me = Some(from_me);
                 proto.id = Some(message_id);
                 proto.participant = participant;
@@ -1449,7 +1609,7 @@ pub(crate) fn build_edit_message(
     remote_jid: &Jid,
     message_id: String,
     participant: Option<String>,
-    new_content: wa::Message,
+    new_content: Box<wa::Message>,
     timestamp_ms: i64,
 ) -> wa::Message {
     {
@@ -1458,14 +1618,14 @@ pub(crate) fn build_edit_message(
             let mut proto_ = wa::message::ProtocolMessage::default();
             proto_.key = buffa::MessageField::some({
                 let mut proto = wa::MessageKey::default();
-                proto.remote_jid = Some(remote_jid.to_string());
+                proto.remote_jid = Some(chat_jid_key_string(remote_jid));
                 proto.from_me = Some(true);
                 proto.id = Some(message_id);
                 proto.participant = participant;
                 proto
             });
             proto_.r#type = Some(wa::message::protocol_message::Type::MessageEdit);
-            proto_.edited_message = buffa::MessageField::some(new_content);
+            proto_.edited_message = buffa::MessageField::from_box(new_content);
             proto_.timestamp_ms = Some(timestamp_ms);
             proto_
         });
@@ -1702,8 +1862,7 @@ impl Client {
                     ..Default::default()
                 },
             )
-            .await
-            .map_err(SendError::from_anyhow)?;
+            .await?;
         Ok(SendResult {
             message_id: crate::MessageId::try_from(request_id)?,
             to: result_to,
@@ -1782,16 +1941,14 @@ impl Client {
         // contacts, each a cold-cache DB read). Stream over indices and rebuild
         // `resolved` in order — assemble_status_participants is position-sensitive.
         const STATUS_LID_RESOLVE_CONCURRENCY: usize = 16;
-        let resolved_indexed: Vec<(usize, Option<Jid>)> =
-            futures::stream::iter(0..recipients.len())
-                .map(|i| async move { (i, self.resolve_recipient_to_lid(&recipients[i]).await) })
-                .buffer_unordered(STATUS_LID_RESOLVE_CONCURRENCY)
-                .collect()
-                .await;
+        let resolved_indexed = futures::stream::iter(0..recipients.len())
+            .map(|i| async move { (i, self.resolve_recipient_to_lid(&recipients[i]).await) })
+            .buffer_unordered(STATUS_LID_RESOLVE_CONCURRENCY);
+        futures::pin_mut!(resolved_indexed);
         let mut resolved: Vec<Option<Jid>> = vec![None; recipients.len()];
         let mut lid_to_pn_map: HashMap<wacore_binary::CompactString, Jid> =
             HashMap::with_capacity(recipients.len() + 1);
-        for (i, lid) in resolved_indexed {
+        while let Some((i, lid)) = resolved_indexed.next().await {
             if let Some(lid_jid) = lid {
                 if recipients[i].is_pn() {
                     lid_to_pn_map.insert(lid_jid.user.clone(), recipients[i].to_non_ad());
@@ -1830,7 +1987,7 @@ impl Client {
                 .signal_cache
                 .get_sender_key(&sender_key_name, &*device_snapshot.backend)
                 .await?
-                .is_some();
+                .is_some_and(|record| !record.is_empty());
 
             if !key_exists {
                 self.reset_sender_key_device_tracking(&to_str).await?;
@@ -1909,9 +2066,7 @@ impl Client {
         {
             Ok(prepared) => prepared,
             Err(e) => {
-                if let Some(SignalProtocolError::NoSenderKeyState(_)) =
-                    e.downcast_ref::<SignalProtocolError>()
-                {
+                if let Some(SignalProtocolError::NoSenderKeyState(_)) = e.signal_error() {
                     log::warn!("No sender key for status broadcast, forcing distribution.");
 
                     self.reset_sender_key_device_tracking(&to_str).await?;
@@ -2046,6 +2201,7 @@ impl Client {
         cached_map: &crate::sender_key_device_cache::SenderKeyDeviceMap,
         own_sending_jid: &Jid,
     ) -> Vec<Jid> {
+        let mut is_warm = cached_map.consecutive_warm_device_lookup();
         let needs_skdm: Vec<Jid> = all_devices
             .iter()
             .filter(|device| {
@@ -2058,9 +2214,8 @@ impl Client {
                 // WA Web parity (ParticipantStore.js skDistribList): a device is
                 // warm only when it AND its primary (device 0) hold the key, so a
                 // forgotten primary redistributes the whole user while a forgotten
-                // companion redistributes only itself. One inner-map resolution
-                // per device (single user-string hash) instead of two.
-                !cached_map.device_and_primary_warm(&device.user, device.device)
+                // companion redistributes only itself.
+                !is_warm(&device.user, device.device)
             })
             .cloned()
             .collect();
@@ -2084,7 +2239,7 @@ impl Client {
         own_sending_jid: &Jid,
         freshness: crate::cache::Freshness,
         force_distribution: bool,
-    ) -> Result<Option<Vec<Jid>>, anyhow::Error> {
+    ) -> Result<Option<Vec<Jid>>, crate::usync::DeviceSyncError> {
         let cached_map = if force_distribution {
             None
         } else {
@@ -2592,7 +2747,7 @@ impl Client {
         &self,
         stanza: Node,
         group_info: &wacore::client::context::GroupRoutingInfo,
-    ) -> Result<Node, anyhow::Error> {
+    ) -> Result<Node, SendError> {
         Ok(wacore::send::ensure_status_participants(stanza, group_info))
     }
 
@@ -2677,7 +2832,7 @@ impl Client {
         {
             Ok(fanout) => fanout,
             Err(error) => {
-                return Err(GroupDirectSendError::Send(SendError::from_anyhow(error)));
+                return Err(GroupDirectSendError::Send(error));
             }
         };
 
@@ -2743,15 +2898,15 @@ impl Client {
                     sent_at: Some(sent_at),
                     request_id: Some(&request_id),
                     edit: Some(edit),
-                    extra_stanza_nodes: wacore::send::message_meta_from_message(&message)
-                        .into_iter()
-                        .collect(),
+                    extra_stanza_nodes: match wacore::send::message_meta_from_message(&message) {
+                        Some(node) => vec![node],
+                        None => Vec::new(),
+                    },
                     borrowed_message_id,
                     ..Default::default()
                 },
             )
-            .await
-            .map_err(SendError::from_anyhow)?;
+            .await?;
         Ok(SendResult {
             message_id: crate::MessageId::try_from(request_id)?,
             to: result_to,
@@ -2806,8 +2961,9 @@ impl Client {
         to: Jid,
         message: &wa::Message,
         options: SendPipelineOptions<'_>,
-    ) -> Result<Option<RecipientFanout>, anyhow::Error> {
-        Box::pin(self.send_message_impl_inner(to, message, options)).await
+    ) -> Result<Option<RecipientFanout>, SendError> {
+        let mut pipeline = Box::pin(self.send_message_impl_inner(to, message, options));
+        std::future::poll_fn(move |cx| poll_send_pipeline(pipeline.as_mut(), cx)).await
     }
 
     async fn send_message_impl_inner(
@@ -2815,7 +2971,7 @@ impl Client {
         to: Jid,
         message: &wa::Message,
         options: SendPipelineOptions<'_>,
-    ) -> Result<Option<RecipientFanout>, anyhow::Error> {
+    ) -> Result<Option<RecipientFanout>, SendError> {
         let SendPipelineOptions {
             sent_at,
             request_id: request_id_override,
@@ -2849,11 +3005,12 @@ impl Client {
         if expected_peer_identity.is_some() && (!peer || to.is_group()) {
             return Err(SendError::InvalidRequest(
                 "expected identity requires an individual peer send".into(),
-            )
-            .into());
+            ));
         }
         if request_id_override.is_some_and(str::is_empty) {
-            return Err(SendError::InvalidRequest("message ID must not be empty".into()).into());
+            return Err(SendError::InvalidRequest(
+                "message ID must not be empty".into(),
+            ));
         }
         if (wacore::send::contains_group_history_payload(message)
             && message.message_history_bundle.is_unset()
@@ -2864,8 +3021,7 @@ impl Client {
             return Err(SendError::InvalidRequest(
                 "group history requires the add-with-history API and its authorized audience"
                     .into(),
-            )
-            .into());
+            ));
         }
         if to.is_group()
             && let Some(protocol) = message.protocol_message.as_option()
@@ -2886,8 +3042,7 @@ impl Client {
                 "newsletter JIDs are not valid on the E2E send path; use \
                  newsletter().edit_message/revoke_message (pin is unsupported on channels)"
                     .into(),
-            )
-            .into());
+            ));
         }
 
         // status@broadcast reactions fan out pairwise to the author's devices;
@@ -2925,7 +3080,6 @@ impl Client {
                 &generated_request_id
             }
         };
-        let tc_issue_target = to.clone();
 
         // Dispatch to a concrete boxed future per branch: this function's own
         // frame stays small (prologue + epilogue), and a DM send never
@@ -2945,17 +3099,16 @@ impl Client {
             requires_connection_generation_check,
             dm_unreached,
         } = if peer && !to.is_group() {
-            box_send_branch(self.send_peer_branch(to, message, request_id, expected_peer_identity))
+            box_send_branch(self.send_peer_branch(&to, message, request_id, expected_peer_identity))
                 .await?
         } else if let Some(recipients) = group_direct_recipients {
             if !to.is_group() {
                 return Err(SendError::InvalidRequest(
                     "group-direct fanout requires a group JID".into(),
-                )
-                .into());
+                ));
             }
             box_send_branch(self.send_group_direct_branch(GroupDirectBranchRequest {
-                to,
+                to: &to,
                 message,
                 request_id,
                 recipients,
@@ -2963,7 +3116,7 @@ impl Client {
             .await?
         } else if to.is_group() {
             box_send_branch(self.send_group_branch(GroupBranchRequest {
-                to,
+                to: &to,
                 message,
                 request_id,
                 edit,
@@ -2975,7 +3128,7 @@ impl Client {
             .await?
         } else {
             box_send_branch(self.send_dm_branch(DmBranchRequest {
-                to,
+                to: &to,
                 message,
                 request_id,
                 sent_at,
@@ -3003,7 +3156,7 @@ impl Client {
         // flushes synchronously, and a persistence failure must abort the send
         // rather than transmit an advance we couldn't save.
         let pending_stanza = stanza_to_send.begin_commit();
-        let confirmation = Box::pin(self.confirm_signal_state_pre_wire()).await?;
+        let confirmation = self.confirm_signal_state_pre_wire().await?;
         let stanza_to_send = pending_stanza.confirm(confirmation).into_payload();
 
         // A borrowed id must not register a phash ack-waiter: the waiter map is
@@ -3023,12 +3176,8 @@ impl Client {
         );
         if !message.message_history_bundle.is_unset() || !message.message_history_notice.is_unset()
         {
-            Box::pin(self.validate_history_publication(
-                &tc_issue_target,
-                message,
-                group_direct_recipients,
-            ))
-            .await?;
+            Box::pin(self.validate_history_publication(&to, message, group_direct_recipients))
+                .await?;
         }
         if (group_devices.is_some() || requires_connection_generation_check)
             && self
@@ -3036,7 +3185,7 @@ impl Client {
                 .load(std::sync::atomic::Ordering::Acquire)
                 != send_generation
         {
-            anyhow::bail!("connection changed while preparing group message");
+            return Err(SendInternalError::ConnectionChangedDuringGroupPrepare.into());
         }
         let awaiting_history_ack = history_expected_phash.is_some();
         if let Some(slot) = history_expected_phash {
@@ -3047,7 +3196,7 @@ impl Client {
             && let Some(phash) = ack_phash
         {
             // Group refresh and message resend have separate lifetimes.
-            let invalidate_group = tc_issue_target.is_group();
+            let invalidate_group = to.is_group();
             if let Some(devices) = group_devices {
                 let mut waiters = self.response_waiters_guard();
                 let registered_epoch = waiters.current_epoch();
@@ -3056,7 +3205,7 @@ impl Client {
                     crate::client::ResponseWaiter::GroupPhash(
                         crate::client::PhashWaiter {
                             expected: phash,
-                            jid: tc_issue_target.clone(),
+                            jid: to.clone(),
                             invalidate_group_cache: true,
                             dm_devices: None,
                             dm_unreached: Vec::new(),
@@ -3082,7 +3231,7 @@ impl Client {
                 self.register_phash_waiter(
                     request_id,
                     phash,
-                    tc_issue_target.clone(),
+                    to.clone(),
                     invalidate_group,
                     covered_dm_devices,
                     dm_unreached,
@@ -3127,19 +3276,16 @@ impl Client {
         if !borrowed_message_id && let Some(secret) = outbound_msg_secret.as_ref() {
             let sender = match outbound_group_sender_identity {
                 Some(s) => Some(s),
-                None => self.dm_sender_identity_for(&tc_issue_target).await,
+                None => self.dm_sender_identity_for(&to).await,
             };
             if let Some(sender) = sender {
-                let is_bot_chat = tc_issue_target.is_bot();
+                let is_bot_chat = to.is_bot();
                 let class = wacore::msg_secret::classify(message, is_bot_chat);
-                Box::pin(self.persist_outbound_msg_secret(
-                    &tc_issue_target,
-                    &sender,
-                    request_id,
-                    secret,
-                    class,
-                    sent_at,
-                ))
+                Box::pin(
+                    self.persist_outbound_msg_secret(
+                        &to, &sender, request_id, secret, class, sent_at,
+                    ),
+                )
                 .await;
             }
         }
@@ -3163,7 +3309,7 @@ impl Client {
         // Fire-and-forget so send_message returns without waiting for the IQ
         if should_issue_tc_token_after_send {
             if let Some(client) = self.self_weak.get().and_then(|w| w.upgrade()) {
-                let target = tc_issue_target;
+                let target = to;
                 self.runtime
                     .spawn(Box::pin(async move {
                         client.issue_tc_token_after_send(&target).await;
@@ -3181,15 +3327,15 @@ impl Client {
     /// never groups.
     async fn send_peer_branch(
         &self,
-        to: Jid,
+        to: &Jid,
         message: &wa::Message,
         request_id: &str,
         expected_identity: Option<[u8; 32]>,
-    ) -> Result<SendBranchOutput, anyhow::Error> {
+    ) -> Result<SendBranchOutput, SendError> {
         let node = {
             // Peer messages are only valid for individual users, not groups
             // Resolve encryption JID and acquire lock ONLY for encryption
-            let encryption_jid = self.resolve_encryption_jid(&to).await;
+            let encryption_jid = self.resolve_encryption_jid(to).await;
             let signal_addr = encryption_jid.to_protocol_address();
 
             let _account_guard = self.lock_companion_account(&encryption_jid).await;
@@ -3206,29 +3352,29 @@ impl Client {
                     .signal_cache
                     .get_identity(&signal_addr, device_snapshot.backend.as_ref())
                     .await?
-                    .ok_or_else(|| anyhow!("proven peer identity is missing"))?;
+                    .ok_or(SendInternalError::ProvenPeerIdentityMissing)?;
                 let record = store_adapter
                     .session_store
                     .load_session(&signal_addr)
                     .await?
-                    .ok_or_else(|| anyhow!("proven peer session is missing"))?;
+                    .ok_or(SendInternalError::ProvenPeerSessionMissing)?;
                 let remote = record
                     .session_state()
-                    .ok_or_else(|| anyhow!("proven peer session has no current state"))?
+                    .ok_or(SendInternalError::ProvenPeerSessionMissingState)?
                     .remote_identity_key()
-                    .map_err(|_| anyhow!("proven peer session has an invalid remote identity"))?
-                    .ok_or_else(|| anyhow!("proven peer session has no remote identity"))?;
+                    .map_err(|_| SendInternalError::ProvenPeerSessionInvalidIdentity)?
+                    .ok_or(SendInternalError::ProvenPeerSessionMissingRemoteIdentity)?;
                 // Both comparisons bind public identity keys to the confirmed peer.
                 if cached.as_ref() != expected.as_slice()
                     || remote.public_key().public_key_bytes() != expected.as_slice()
                 {
-                    return Err(anyhow!("peer identity changed after proof validation"));
+                    return Err(SendInternalError::PeerIdentityChangedAfterProof.into());
                 }
             }
             wacore::send::prepare_peer_stanza_for_role(
                 &mut store_adapter.session_store,
                 &mut store_adapter.identity_store,
-                to,
+                to.clone(),
                 &signal_addr,
                 message,
                 request_id,
@@ -3245,7 +3391,7 @@ impl Client {
     async fn send_group_branch(
         &self,
         request: GroupBranchRequest<'_>,
-    ) -> Result<SendBranchOutput, anyhow::Error> {
+    ) -> Result<SendBranchOutput, SendError> {
         let GroupBranchRequest {
             to,
             message,
@@ -3274,7 +3420,7 @@ impl Client {
             // sender-key chain advance per (group, sender) at the cipher.
             let group_info = self
                 .groups()
-                .routing_info_with_freshness(&to, group_metadata_freshness)
+                .routing_info_with_freshness(to, group_metadata_freshness)
                 .await?;
 
             // Borrow from the held snapshot: no field clones, the Arc keeps it alive.
@@ -3287,7 +3433,7 @@ impl Client {
             let own_lid = device_snapshot
                 .lid
                 .as_ref()
-                .ok_or_else(|| anyhow!("LID not set, cannot send to group"))?;
+                .ok_or(SendInternalError::MissingOwnLidForGroup)?;
 
             // One encode feeds retry cache and wire; mci-hoist re-encodes (folded context).
             let shared_content = message
@@ -3298,7 +3444,7 @@ impl Client {
             // the id is borrowed: it would replace the original message's
             // retry-cache entry, so a retry receipt for it returns this edit.
             if !borrowed_message_id {
-                self.add_recent_message(&to, request_id, message, shared_content.clone())
+                self.add_recent_message(to, request_id, message, shared_content.clone())
                     .await;
             }
 
@@ -3348,7 +3494,7 @@ impl Client {
                     .signal_cache
                     .get_sender_key(&sender_key_name, &*device_snapshot.backend)
                     .await?;
-                let key_exists = record.is_some();
+                let key_exists = record.as_ref().is_some_and(|record| !record.is_empty());
                 // Read the chain iteration through the shared `Arc` without cloning
                 // the record: borrow the current state instead of `*_mut().cloned()`.
                 let needs_rotation = record
@@ -3357,7 +3503,10 @@ impl Client {
                     .and_then(|state| state.sender_chain_key())
                     .map(|ck| ck.iteration())
                     .is_some_and(|iter| iter >= SENDER_KEY_ROTATION_THRESHOLD);
-                Ok::<(bool, bool), anyhow::Error>((key_exists, needs_rotation))
+                Ok::<(bool, bool), wacore::store::signal_cache::SenderKeyCacheError>((
+                    key_exists,
+                    needs_rotation,
+                ))
             };
 
             let (key_exists, needs_rotation) = read_sender_key_state().await?;
@@ -3368,7 +3517,7 @@ impl Client {
                 // merely raced the winner's delete->recreate window sees the
                 // fresh record here and downgrades to a warm send instead of
                 // redistributing to every member again.
-                distribution_guard = Some(self.group_distribution_lock(&to).await);
+                distribution_guard = Some(self.group_distribution_lock(to).await);
                 let (key_exists, needs_rotation) = read_sender_key_state().await?;
                 force_skdm = !key_exists || needs_rotation;
                 if force_skdm {
@@ -3424,7 +3573,7 @@ impl Client {
                     }
                     None => self
                         .resolve_skdm_targets_memoized(
-                            &to,
+                            to,
                             &to_str,
                             &group_info_for_memo,
                             &own_sending_jid,
@@ -3449,7 +3598,7 @@ impl Client {
                         // already marked warm by the winner and downgrades to a
                         // plain skmsg send; if the winner failed, the targets
                         // are still cold and this send distributes normally.
-                        distribution_guard = Some(self.group_distribution_lock(&to).await);
+                        distribution_guard = Some(self.group_distribution_lock(to).await);
                         // Force a DB re-read: a concurrent warm send may have
                         // started the cache init before the winner's marking
                         // landed and then published that stale (empty) map,
@@ -3458,7 +3607,7 @@ impl Client {
                         self.sender_key_device_cache.invalidate(&to_str).await;
                         match self
                             .resolve_skdm_targets_memoized(
-                                &to,
+                                to,
                                 &to_str,
                                 &group_info_for_memo,
                                 &own_sending_jid,
@@ -3525,7 +3674,7 @@ impl Client {
                     own_jid,
                     own_lid,
                     account: account_info.as_deref(),
-                    to: &to,
+                    to,
                     message,
                     message_id: request_id,
                     force_distribution: force_skdm,
@@ -3568,9 +3717,7 @@ impl Client {
                     prepared.node
                 }
                 Err(e) => {
-                    if let Some(SignalProtocolError::NoSenderKeyState(_)) =
-                        e.downcast_ref::<SignalProtocolError>()
-                    {
+                    if let Some(SignalProtocolError::NoSenderKeyState(_)) = e.signal_error() {
                         log::warn!(
                             "No sender key for group {}, forcing distribution.",
                             to.observe()
@@ -3580,7 +3727,7 @@ impl Client {
                         // single-flight guard as a cold send (a warm send that
                         // lost its sender key arrives here without one).
                         if distribution_guard.is_none() {
-                            distribution_guard = Some(self.group_distribution_lock(&to).await);
+                            distribution_guard = Some(self.group_distribution_lock(to).await);
                         }
 
                         // Re-check under the guard: a concurrent retry may have
@@ -3591,7 +3738,7 @@ impl Client {
                         let warm_targets = if key_recreated {
                             self.sender_key_device_cache.invalidate(&to_str).await;
                             self.resolve_skdm_targets_memoized(
-                                &to,
+                                to,
                                 &to_str,
                                 &group_info_for_memo,
                                 &own_sending_jid,
@@ -3623,7 +3770,7 @@ impl Client {
                                 own_jid,
                                 own_lid,
                                 account: account_info.as_deref(),
-                                to: &to,
+                                to,
                                 message,
                                 message_id: request_id,
                                 force_distribution: retry_force,
@@ -3651,7 +3798,7 @@ impl Client {
                         group_devices = Some(retry_addressed);
                         retry_prepared.node
                     } else {
-                        return Err(e);
+                        return Err(e.into());
                     }
                 }
             }
@@ -3672,12 +3819,44 @@ impl Client {
         })
     }
 
+    async fn cold_query_lid_for_pn(&self, to: &Jid) {
+        let sid = self.generate_request_id();
+        let spec = wacore::iq::usync::LidQuerySpec::new(vec![to.to_non_ad()], sid);
+        // Best-effort: WA Web also catches and warns on failure
+        match self.execute(spec).await {
+            Ok(resp) => {
+                for mapping in &resp.lid_mappings {
+                    if let Err(e) = self
+                        .add_lid_pn_mapping(
+                            &mapping.lid,
+                            &mapping.phone_number,
+                            crate::lid_pn_cache::LearningSource::Usync,
+                        )
+                        .await
+                    {
+                        log::warn!(
+                            "Failed to persist LID mapping {} -> {}: {e:?}",
+                            ObservedJid::from(&mapping.phone_number),
+                            mapping.lid
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                log::warn!(
+                    "LID query failed for {}, falling back to PN: {e:?}",
+                    to.observe()
+                );
+            }
+        }
+    }
+
     /// DM branch of [`Self::send_message_impl`]: pairwise Signal encryption
     /// with device fan-out (also used by status-reaction add-ons).
     async fn send_dm_branch(
         &self,
         request: DmBranchRequest<'_>,
-    ) -> Result<SendBranchOutput, anyhow::Error> {
+    ) -> Result<SendBranchOutput, SendError> {
         let DmBranchRequest {
             to,
             message,
@@ -3714,7 +3893,7 @@ impl Client {
                     )
                     .await;
                 } else {
-                    self.add_recent_message(&to, request_id, message, shared_content.clone())
+                    self.add_recent_message(to, request_id, message, shared_content.clone())
                         .await;
                 }
             }
@@ -3739,56 +3918,54 @@ impl Client {
 
             // PN→LID mapping (WA Web: ManagePhoneNumberMappingJob)
             if to.is_pn() && self.lid_pn_cache.get_current_lid(&to.user).await.is_none() {
-                let sid = self.generate_request_id();
-                let spec = wacore::iq::usync::LidQuerySpec::new(vec![to.to_non_ad()], sid);
-                // Best-effort: WA Web also catches and warns on failure
-                match self.execute(spec).await {
-                    Ok(resp) => {
-                        for mapping in &resp.lid_mappings {
-                            if let Err(e) = self
-                                .add_lid_pn_mapping(
-                                    &mapping.lid,
-                                    &mapping.phone_number,
-                                    crate::lid_pn_cache::LearningSource::Usync,
-                                )
-                                .await
-                            {
-                                log::warn!(
-                                    "Failed to persist LID mapping {} -> {}: {e:?}",
-                                    mapping.phone_number,
-                                    mapping.lid
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "LID query failed for {}, falling back to PN: {e:?}",
-                            to.observe()
-                        );
-                    }
-                }
+                Box::pin(self.cold_query_lid_for_pn(to)).await;
             }
 
             // The LID-vs-PN wire namespace is an account-level decision: the
             // server 400-nacks LID-addressed DMs from accounts that are not
             // 1:1-LID-migrated (issue #941).
-            let recipient_bare = self.resolve_dm_wire_jid(&to).await;
+            let recipient_bare = self.resolve_dm_wire_jid(to).await;
 
-            let stanza_to = dm_stanza_to(&recipient_bare, &to);
+            let stanza_to = dm_stanza_to(&recipient_bare, to);
+
+            let peer_recipient_pn = if !is_status_addon {
+                self.resolve_peer_recipient_pn(&stanza_to).await
+            } else {
+                None
+            };
 
             // DM fanout, memoized per recipient: a warm repeat DM skips both
             // registry lookups, the list rebuild and the phash. See
             // `resolve_dm_devices_memoized` for its freshness contract.
             let dm_devices = self
                 .resolve_dm_devices_memoized(
-                    &to,
+                    to,
                     &recipient_bare,
                     own_jid,
                     device_snapshot.lid.as_ref(),
                     device_freshness,
                 )
                 .await?;
+
+            // Status addons (reactions to status@broadcast) borrow this DM branch,
+            // but WA Web excludes hosted devices from status contexts (status_session_address
+            // returns None for @hosted and @hosted.lid).
+            let dm_devices =
+                if is_status_addon && dm_devices.devices().iter().any(|d| d.is_hosted()) {
+                    let filtered: Vec<Jid> = dm_devices
+                        .devices()
+                        .iter()
+                        .filter(|d| !d.is_hosted())
+                        .cloned()
+                        .collect();
+                    std::sync::Arc::new(wacore::send::ResolvedDmDevices::new(
+                        filtered,
+                        own_jid,
+                        device_snapshot.lid.as_ref(),
+                    ))
+                } else {
+                    dm_devices
+                };
 
             // Resolved once per memo entry: the session pre-check, the lock
             // keys and the encrypt fan-out all address the same devices. The
@@ -3820,7 +3997,7 @@ impl Client {
             // path but WA Web does not attach tctokens to them.
             if !to.is_group() && !to.is_newsletter() && !is_status_addon {
                 should_issue_tc_token_after_send = self
-                    .maybe_include_tc_token(&to, &mut extra_stanza_nodes, sent_at)
+                    .maybe_include_tc_token(to, &mut extra_stanza_nodes, sent_at)
                     .await;
             }
             if should_issue_tc_token_after_send {
@@ -3833,7 +4010,7 @@ impl Client {
 
             let mut stores = store_adapter.as_signal_stores();
 
-            let prepared = wacore::send::prepare_dm_stanza(
+            let prepared = Box::pin(wacore::send::prepare_dm_stanza(
                 &*self.runtime,
                 &mut stores,
                 self,
@@ -3842,6 +4019,7 @@ impl Client {
                     own_lid: device_snapshot.lid.as_ref(),
                     account: device_snapshot.account.as_deref(),
                     to: &stanza_to,
+                    peer_recipient_pn: peer_recipient_pn.as_ref(),
                     message,
                     message_id: request_id,
                     edit: edit.as_ref(),
@@ -3849,8 +4027,9 @@ impl Client {
                     devices: &dm_devices,
                     pre_encoded: shared_content.as_deref().map(Vec::as_slice),
                 },
-            )
-            .await?;
+            ))
+            .await
+            .map_err(SendError::from)?;
             (prepared, dm_devices)
         };
         Ok(SendBranchOutput {
@@ -3885,7 +4064,7 @@ impl Client {
     async fn send_group_direct_branch(
         &self,
         request: GroupDirectBranchRequest<'_>,
-    ) -> Result<SendBranchOutput, anyhow::Error> {
+    ) -> Result<SendBranchOutput, SendError> {
         let GroupDirectBranchRequest {
             to,
             message,
@@ -3897,12 +4076,12 @@ impl Client {
                 .iter()
                 .any(|jid| !matches!(jid.server, Server::Pn | Server::Lid))
         {
-            anyhow::bail!("group-direct audience must contain user JIDs");
+            return Err(SendInternalError::InvalidGroupDirectAudience.into());
         }
 
         let group_info = self
             .groups()
-            .routing_info_with_freshness(&to, crate::cache::Freshness::Refresh)
+            .routing_info_with_freshness(to, crate::cache::Freshness::Refresh)
             .await?;
         let device_snapshot = self.persistence_manager.get_device_snapshot();
         let own_jid = device_snapshot
@@ -3912,7 +4091,7 @@ impl Client {
         let own_lid = device_snapshot
             .lid
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("LID not set, cannot send to group"))?;
+            .ok_or(SendInternalError::MissingOwnLidForGroup)?;
 
         let mut group_recipients = Vec::with_capacity(recipients.len());
         for requested in recipients {
@@ -3921,7 +4100,7 @@ impl Client {
                 .iter()
                 .find(|member| same_group_user(member, requested, &group_info))
             else {
-                anyhow::bail!("group-direct recipient is no longer a group member");
+                return Err(SendInternalError::GroupDirectRecipientNotMember.into());
             };
             if !group_recipients
                 .iter()
@@ -3931,7 +4110,7 @@ impl Client {
             }
         }
         if group_recipients.is_empty() {
-            anyhow::bail!("group-direct audience became empty");
+            return Err(SendInternalError::EmptyGroupDirectAudience.into());
         }
 
         let mut device_queries = Vec::with_capacity(group_recipients.len() + 1);
@@ -3996,7 +4175,7 @@ impl Client {
             .message_context_info
             .is_unset()
             .then(|| std::sync::Arc::new(waproto::codec::message_to_vec(message)));
-        self.add_recent_message(&to, request_id, message, shared_content.clone())
+        self.add_recent_message(to, request_id, message, shared_content.clone())
             .await;
         let mut store_adapter = self.signal_adapter().with_session_fence(session_guards);
         let mut stores = store_adapter.as_signal_stores();
@@ -4008,7 +4187,8 @@ impl Client {
                 own_jid,
                 own_lid: Some(own_lid),
                 account: device_snapshot.account.as_deref(),
-                to: &to,
+                to,
+                peer_recipient_pn: None,
                 message,
                 message_id: request_id,
                 edit: None,
@@ -4017,7 +4197,8 @@ impl Client {
                 pre_encoded: shared_content.as_deref().map(Vec::as_slice),
             },
         )
-        .await?;
+        .await
+        .map_err(SendError::from)?;
 
         prepared
             .node
@@ -4029,7 +4210,7 @@ impl Client {
         }
         match prepared.node.content.as_mut() {
             Some(NodeContent::Nodes(children)) => children.push(marker.build()),
-            _ => anyhow::bail!("group-direct message lost its participant fanout"),
+            _ => return Err(SendInternalError::MissingGroupDirectFanout.into()),
         }
 
         let sender_identity = match group_info.addressing_mode {
@@ -4118,6 +4299,32 @@ impl Client {
         let mut keys = self.resolve_encryption_jids(device_jids).await;
         sort_session_lock_keys(&mut keys);
         keys
+    }
+
+    pub(crate) async fn resolve_peer_recipient_pn(&self, chat: &Jid) -> Option<Jid> {
+        if !chat.is_lid() {
+            return None;
+        }
+        let own = self.persistence_manager.get_device_snapshot();
+        if own
+            .lid
+            .as_ref()
+            .is_some_and(|lid| lid.is_same_chat_as(chat))
+        {
+            return own.pn.as_ref().map(Jid::to_non_ad);
+        }
+        // PN aliases can outlive a phone change. Web resolves from the final
+        // LID's reverse mapping, never from the caller's original PN alias.
+        match self.get_lid_pn_entry(chat).await {
+            Ok(entry) => entry.map(|entry| Jid::pn(&*entry.phone_number)),
+            Err(error) => {
+                log::warn!(
+                    "LID-PN lookup failed for {}, sending without peer_recipient_pn: {error:?}",
+                    chat.observe()
+                );
+                None
+            }
+        }
     }
 
     /// [`Self::resolve_encryption_jid`] over a device list, in order.
@@ -4223,6 +4430,7 @@ pub(crate) fn dm_stanza_to(recipient_bare: &Jid, to: &Jid) -> Jid {
 mod tests {
     mod action_identity_tests;
     mod creation_tests;
+    mod dm_peer_identity_tests;
     mod message_reference_tests;
     mod privacy_tokens;
     mod request_tests;
@@ -4391,13 +4599,14 @@ mod tests {
     fn a_dm_with_no_recipient_device_stays_typed_through_the_send_path() {
         use wacore::send::NoRecipientDeviceError;
 
-        let failed: anyhow::Error = NoRecipientDeviceError::EncryptionFailed {
-            attempted: 2,
-            source: anyhow!("session with 5511900000099:1 not found"),
-        }
-        .into();
-        // Wrapped the way the send path bubbles it: through `?` under context.
-        let mapped = SendError::from_anyhow(failed.context("sending dm"));
+        let failed =
+            wacore::send::DmStanzaError::NoRecipient(NoRecipientDeviceError::EncryptionFailed {
+                attempted: 2,
+                source: wacore::error::BoxedErrorSource::new(
+                    wacore::send::DeviceEncryptionError::NoCiphertext,
+                ),
+            });
+        let mapped = SendError::from(failed);
         let SendError::NoRecipientDevice(NoRecipientDeviceError::EncryptionFailed {
             attempted,
             ..
@@ -4407,14 +4616,64 @@ mod tests {
         };
         assert_eq!(*attempted, 2);
 
-        let unresolved = SendError::from_anyhow(NoRecipientDeviceError::Unresolved.into());
+        let typed = SendError::from(wacore::send::DmStanzaError::NoRecipient(
+            NoRecipientDeviceError::Unresolved,
+        ));
         assert!(matches!(
-            unresolved,
+            typed,
             SendError::NoRecipientDevice(NoRecipientDeviceError::Unresolved)
         ));
         assert!(
-            std::error::Error::source(&unresolved).is_some(),
+            std::error::Error::source(&typed).is_some(),
             "the typed cause must stay in the source chain"
+        );
+
+        let primary = SendError::from(crate::client::SessionEnsureError::PrimaryRejected(
+            wacore::send::PrimaryDeviceRejected::new(406),
+        ));
+        assert!(matches!(primary, SendError::PrimaryDeviceRejected(_)));
+    }
+
+    #[test]
+    fn prekey_fetch_iq_failures_remain_matchable() {
+        let error = crate::client::SessionEnsureError::PreKeyFetch(
+            crate::prekeys::PreKeyFetchError::Iq(IqError::Timeout),
+        );
+        assert!(matches!(
+            SendError::from(error),
+            SendError::Iq(IqError::Timeout)
+        ));
+
+        let response = crate::test_utils::node_to_owned_ref(
+            &NodeBuilder::new("iq").attr("type", "error").build(),
+        );
+        let rejected = IqError::ServerError {
+            code: 429,
+            text: "rate limited".into(),
+            error_type: None,
+            backoff: Some(5),
+            response: crate::request::RejectionStanza::from(response),
+        };
+        let error = crate::client::SessionEnsureError::PreKeyFetch(
+            crate::prekeys::PreKeyFetchError::Iq(rejected),
+        );
+        assert!(matches!(
+            SendError::from(error),
+            SendError::Iq(IqError::ServerError {
+                code: 429,
+                backoff: Some(5),
+                ..
+            })
+        ));
+
+        let error = crate::client::SessionEnsureError::PreKeyFetch(
+            crate::prekeys::PreKeyFetchError::PrimaryIdentityChanged,
+        );
+        let mapped = SendError::from(error);
+        assert!(matches!(mapped, SendError::Internal(_)));
+        assert!(
+            crate::ErrorChainExt::sources(&mapped)
+                .any(|source| source.is::<crate::prekeys::PreKeyFetchError>())
         );
     }
 
@@ -5042,6 +5301,39 @@ mod tests {
         /// measured in.
         fn frame_len(&self, index: usize) -> usize {
             self.transport.sent()[index].len()
+        }
+    }
+
+    #[tokio::test]
+    async fn cleared_sender_key_recreates_distribution_on_normal_group_send() {
+        use wacore::libsignal::store::sender_key_name::SenderKeyName;
+        for fixture in [
+            GroupSendFixture::new().await,
+            GroupSendFixture::new_lid(2).await,
+        ] {
+            fixture.send_text("before clear").await;
+            let key = SenderKeyName::from_parts(
+                &fixture.group.to_string(),
+                fixture.own_sending.to_protocol_address().as_str(),
+            );
+            let backend = fixture.client.persistence_manager.backend();
+            fixture
+                .client
+                .signal_cache
+                .clear_sender_key_durable(&key, backend.as_ref())
+                .await
+                .unwrap();
+            let index = fixture.transport.sent_count();
+            fixture.send_text("after clear").await;
+            let owned = fixture.stanza(index).await;
+            let node = owned.get();
+            let participants = node
+                .get_optional_child("participants")
+                .expect("fresh key distribution");
+            assert_eq!(
+                participants.children().unwrap().len(),
+                fixture.recipient_devices
+            );
         }
     }
 
@@ -5772,6 +6064,12 @@ mod tests {
         // 4. A write touching a stranger is the re-stamp: the generation
         //    moved, and the log proves the change missed this group.
         fixture.send_text("re-warm").await;
+        let memo = fixture
+            .client
+            .group_devices_memo
+            .get(&fixture.group)
+            .await
+            .unwrap();
         let before = fixture.client.device_memo_stats();
         fixture.client.device_topology.record(["12025550111"]);
         fixture.send_text("after an unrelated user changed").await;
@@ -5789,6 +6087,13 @@ mod tests {
             "a re-stamp serves the same device Arc, so the SKDM memo still \
              hits behind it: {window}"
         );
+        let restamped = fixture
+            .client
+            .group_devices_memo
+            .get(&fixture.group)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&memo, &restamped));
     }
 
     /// The counterpart: a forgotten device (a retry receipt's
@@ -6658,6 +6963,42 @@ mod tests {
         // Participant should be the original sender with device number stripped
         assert_eq!(key.participant, Some("236395184570386@lid".to_string()));
         assert_eq!(key.id, Some(message_id));
+    }
+
+    #[test]
+    fn test_build_revoke_and_edit_preserve_agent_while_stripping_device() {
+        let bot_with_device: Jid = "12345.2:1@bot".parse().unwrap();
+        let bot_without_device: Jid = "12345.2@bot".parse().unwrap();
+
+        for jid in [&bot_with_device, &bot_without_device] {
+            let revoke = build_revoke_message(jid, true, "MSG-ID".to_string(), None);
+            let key = revoke
+                .protocol_message
+                .into_option()
+                .unwrap()
+                .key
+                .into_option()
+                .unwrap();
+            assert_eq!(key.remote_jid.as_deref(), Some("12345.2@bot"));
+
+            let mut edit_content = wa::Message::default();
+            edit_content.conversation = Some("edited".to_string());
+            let edit = build_edit_message(
+                jid,
+                "MSG-ID".to_string(),
+                None,
+                Box::new(edit_content),
+                1000,
+            );
+            let key = edit
+                .protocol_message
+                .into_option()
+                .unwrap()
+                .key
+                .into_option()
+                .unwrap();
+            assert_eq!(key.remote_jid.as_deref(), Some("12345.2@bot"));
+        }
     }
 
     // Fictitious JIDs (not real PII):
@@ -7724,7 +8065,7 @@ mod tests {
                 &to,
                 "ORIG_ID".to_string(),
                 None,
-                new_content,
+                Box::new(new_content),
                 1_700_000_000_000,
             );
 
@@ -8210,8 +8551,6 @@ mod tests {
             }
         }
 
-        /// `get_base_message` unwraps in one fixed order, so a wrapper nested the
-        /// other way round needs another pass to reach the payload.
         #[test]
         fn wrappers_nested_in_either_order_keep_their_biz_node() {
             fn future_proof(
@@ -8269,14 +8608,14 @@ mod tests {
                 .expect("no caller node conflicts here")
         }
 
-        /// DM: `<bot biz_bot="1"/>` is prepended before the `<biz>`. The
-        /// order matters because it is part of the wire shape.
+        /// DM payment flow: `<bot biz_bot="1"/>` is prepended before the
+        /// `<biz>`. The order matters because it is part of the wire shape.
         #[test]
-        fn dm_emits_bot_before_biz() {
+        fn dm_payment_emits_bot_before_biz() {
             let nodes = assemble(
                 &jid("5511999999999@s.whatsapp.net"),
                 None,
-                Some(quick_reply_biz()),
+                Some(payment_biz()),
                 vec![],
             );
             assert_eq!(nodes.len(), 2, "expected [<bot>, <biz>]");
@@ -8292,6 +8631,21 @@ mod tests {
             assert_eq!(nodes[1].tag, "biz");
         }
 
+        /// DM buttons and lists: no `<bot>`. With it the phone drops the
+        /// whole message (#1881); groups never needed it.
+        #[test]
+        fn dm_buttons_omit_bot() {
+            for to in ["5511999999999@s.whatsapp.net", "100000000000001@lid"] {
+                for button in ["quick_reply", "single_select", "cta_url"] {
+                    let biz = infer_biz_node(&msg_with_native_flow_button(button), FIXED_NOW)
+                        .expect("native flow produces biz");
+                    let nodes = assemble(&jid(to), None, Some(biz), vec![]);
+                    assert_eq!(nodes.len(), 1, "{to} {button}");
+                    assert_eq!(nodes[0].tag, "biz", "{to} {button}");
+                }
+            }
+        }
+
         /// Group: `<bot>` is NOT emitted; only `<biz>`.
         #[test]
         fn group_omits_bot() {
@@ -8305,7 +8659,7 @@ mod tests {
             assert_eq!(nodes[0].tag, "biz");
         }
 
-        /// LID DM (non-group): `<bot>` is still emitted.
+        /// LID DM payment flow (non-group): `<bot>` is still emitted.
         #[test]
         fn lid_dm_emits_bot() {
             let nodes = assemble(
@@ -8336,7 +8690,7 @@ mod tests {
             let nodes = assemble(
                 &jid("X@s.whatsapp.net"),
                 Some(meta),
-                Some(quick_reply_biz()),
+                Some(payment_biz()),
                 vec![user_a, user_b],
             );
             assert_eq!(nodes.len(), 5);
@@ -8887,7 +9241,7 @@ mod tests {
         let message =
             pdo_request_message(wa::message::PeerDataOperationRequestType::HistorySyncOnDemand);
         let mut preparing =
-            Box::pin(client.send_peer_branch(peer.clone(), &message, "proof-race", Some(expected)));
+            Box::pin(client.send_peer_branch(&peer, &message, "proof-race", Some(expected)));
         assert!(futures::poll!(&mut preparing).is_pending());
         // A different canonical session owner completes an identity replacement
         // after the primary's preliminary proof check and before encryption.
@@ -9227,7 +9581,7 @@ mod tests {
         // Caller passes the PN form; the resolved namespace must win on the wire.
         let result = client
             .send_message_impl(
-                peer_pn,
+                peer_pn.clone(),
                 &msg,
                 SendPipelineOptions {
                     request_id: Some(request_id),
@@ -9261,6 +9615,13 @@ mod tests {
             peer_lid.user.as_str(),
             "outer to user must be the peer LID"
         );
+        // #1924: the number the caller addressed rides along, so our other
+        // devices can name the new LID chat.
+        assert_eq!(
+            node.attrs().optional_string("peer_recipient_pn").as_deref(),
+            Some(peer_pn.to_non_ad().to_string().as_str()),
+            "a LID-addressed DM must carry the peer's number"
+        );
 
         // Uniformity guard: every <participants>/<to> is LID too (no mix).
         let participants = node
@@ -9283,6 +9644,51 @@ mod tests {
                 "participant {pj} must be LID (uniform namespace)"
             );
         }
+    }
+
+    /// #1924: a caller that already holds the LID still gets the peer's number
+    /// on the stanza, from the stored LID-PN mapping, as WA Web resolves it
+    /// with `getPhoneNumber(chatJid)`.
+    #[tokio::test]
+    async fn dm_addressed_by_lid_carries_mapped_peer_recipient_pn() {
+        let client = crate::test_utils::create_test_client_with_name("lid_dm_peer_pn").await;
+        let (peer_pn, peer_lid) = seed_dm_wire_namespace_state(&client).await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLidMigrated(true))
+            .await;
+
+        let request_id = "LID_DM_PEER_PN_1";
+        let waiter = client
+            .wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", request_id));
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("hi".into());
+            proto
+        };
+        let result = client
+            .send_message_impl(
+                peer_lid.to_non_ad(),
+                &msg,
+                SendPipelineOptions {
+                    request_id: Some(request_id),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            result.is_err(),
+            "test client has no socket; send captures the stanza then errors"
+        );
+
+        let node = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("sent node should be captured")
+            .expect("sent node waiter should resolve");
+        assert_eq!(
+            node.attrs().optional_string("peer_recipient_pn").as_deref(),
+            Some(peer_pn.to_non_ad().to_string().as_str()),
+        );
     }
 
     /// Regression for #941: an account that is NOT 1:1-LID-migrated must keep
@@ -9331,6 +9737,10 @@ mod tests {
         assert!(
             to_jid.is_pn(),
             "outer <message to> must stay PN on an unmigrated account, got {to_str}"
+        );
+        assert!(
+            node.attrs().optional_string("peer_recipient_pn").is_none(),
+            "a PN-addressed DM already names the number"
         );
         assert_eq!(
             to_jid.user.as_str(),
@@ -9879,6 +10289,71 @@ mod tests {
             result.recipient_fanout.is_none(),
             "a status send must not describe itself in a DM's terms"
         );
+    }
+
+    /// A status reaction to status@broadcast excludes hosted devices (:99@hosted / :99@hosted.lid)
+    /// from the fanout, even when the author's device list includes them.
+    #[tokio::test]
+    async fn a_status_reaction_excludes_hosted_devices() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer_pn, _peer_lid) = seed_dm_wire_namespace_state(&client).await;
+
+        client
+            .update_device_list(wacore::store::traits::DeviceListRecord {
+                user: peer_pn.user.clone().into(),
+                devices: [
+                    wacore::store::traits::DeviceInfo::new(0, None),
+                    wacore::store::traits::DeviceInfo::new(99, None).with_hosting(true),
+                ]
+                .into(),
+                timestamp: wacore::time::now_secs(),
+                phash: None,
+                raw_id: None,
+            })
+            .await
+            .expect("seed peer device list with hosted device");
+
+        let reaction = {
+            let mut proto = wa::Message::default();
+            proto.reaction_message = buffa::MessageField::some({
+                let mut proto = wa::message::ReactionMessage::default();
+                proto.key = buffa::MessageField::some({
+                    let mut proto = wa::MessageKey::default();
+                    proto.remote_jid = Some(Jid::status_broadcast().to_string());
+                    proto.from_me = Some(false);
+                    proto.id = Some("STATUSPOST_HOSTED".into());
+                    proto.participant = Some(peer_pn.to_string());
+                    proto
+                });
+                proto.text = Some("\u{1f44d}".into());
+                proto
+            });
+            proto
+        };
+
+        let result = client
+            .send_message(Jid::status_broadcast(), reaction)
+            .await
+            .expect("a status reaction fans out to author devices excluding hosted");
+
+        assert_eq!(result.to, Jid::status_broadcast());
+        assert!(result.recipient_fanout.is_none());
+
+        let last_index = transport.sent_count() - 1;
+        let stanza = crate::test_utils::decode_sent_iq(&transport, last_index).await;
+        let node = stanza.get();
+        if let Some(participants) = node.get_optional_child("participants")
+            && let Some(children) = participants.children()
+        {
+            for child in children {
+                if let Some(jid) = child.attrs().optional_jid("jid") {
+                    assert!(
+                        !jid.is_hosted(),
+                        "status fanout must not include hosted devices: {jid}"
+                    );
+                }
+            }
+        }
     }
 
     /// `SendResult::message` is the message as the pipeline encoded it: the
@@ -10617,7 +11092,10 @@ mod tests {
         #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
         #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
         impl crate::transport::Transport for PausedTransport {
-            async fn send(&self, data: bytes::Bytes) -> anyhow::Result<()> {
+            async fn send(
+                &self,
+                data: bytes::Bytes,
+            ) -> Result<(), crate::transport::TransportError> {
                 crate::transport::Transport::send(self.capture.as_ref(), data).await?;
                 self.entered.notify_one();
                 self.release.acquire().await.unwrap().forget();

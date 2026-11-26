@@ -41,6 +41,44 @@ fn absent_bundle_families_keep_their_public_types() {
 }
 
 #[test]
+fn reclaimed_labyrinth_inputs_keep_their_distinct_wire_contracts() {
+    use buffa::{MessageView as _, ViewEncode as _};
+    let historical = [0x0a, 1, 1, 0x12, 1, 2, 0x1a, 1, b'x', 0x20, 1, 0x2a, 1, 3];
+    let current = [0x0a, 1, 1, 0x10, 2, 0x1a, 1, b'x', 0x20, 1, 0x2a, 1, 3];
+    let old = wa::DecryptMessageInput::decode_from_slice(&historical).unwrap();
+    let new = wa::WebDecryptMessageInput::decode_from_slice(&current).unwrap();
+    assert_eq!(old.epoch_anon_id, [2]);
+    assert_eq!(new.epoch_anon_id, 2);
+    assert_eq!(old.encode_to_vec(), historical);
+    assert_eq!(new.encode_to_vec(), current);
+    assert!(wa::DecryptMessageInput::decode_from_slice(&current).is_err());
+    assert!(wa::WebDecryptMessageInput::decode_from_slice(&historical).is_err());
+    let old_view = wa::DecryptMessageInputView::decode_view(&historical).unwrap();
+    let new_view = wa::WebDecryptMessageInputView::decode_view(&current).unwrap();
+    assert_eq!(old_view.epoch_anon_id, [2]);
+    assert_eq!(new_view.epoch_anon_id, 2);
+    assert_eq!(old_view.encode_to_vec(), historical);
+    assert_eq!(new_view.encode_to_vec(), current);
+    assert_eq!(old_view.to_owned_message().unwrap(), old);
+    assert_eq!(new_view.to_owned_message().unwrap(), new);
+}
+
+#[test]
+fn reclaimed_labyrinth_outputs_preserve_flat_and_wrapped_payloads() {
+    let historical = [0x0a, 1, 42];
+    let current = [0x0a, 3, 0x0a, 1, 42];
+    let old = wa::DecryptMessageOutput::decode_from_slice(&historical).unwrap();
+    let new = wa::WebDecryptMessageOutput::decode_from_slice(&current).unwrap();
+    assert_eq!(old.plaintext_payload.as_deref(), Some([42].as_slice()));
+    let Some(wa::web_decrypt_message_output::Result::Success(success)) = &new.result else {
+        panic!("expected wrapped success");
+    };
+    assert_eq!(success.plaintext_payload, [42]);
+    assert_eq!(old.encode_to_vec(), historical);
+    assert_eq!(new.encode_to_vec(), current);
+}
+
+#[test]
 fn message_clone_preserves_retained_and_new_fields_without_aliasing() {
     // Retained field 117 contains a nested conversation, and new field 132
     // contains an empty FutureProofMessage. Both must survive Clone unchanged.
@@ -68,6 +106,57 @@ fn message_clone_preserves_retained_and_new_fields_without_aliasing() {
     );
     cloned.clone_from(&original);
     assert_eq!(cloned, original);
+}
+
+#[test]
+fn bot_metadata_clone_preserves_nested_fields_without_aliasing() {
+    let mut session = wa::BotSessionMetadata::default();
+    session.session_id = Some("fixture-session".into());
+    let mut original = wa::BotMetadata::default();
+    original.persona_id = Some("fixture-persona".into());
+    original.session_metadata = Some(session).into();
+    original.ai_conversation_context = Some(vec![1, 2, 3]);
+
+    let encoded = original.encode_to_vec();
+    let mut cloned = original.clone();
+    assert_eq!(cloned, original);
+    assert_eq!(cloned.encode_to_vec(), encoded);
+    cloned.session_metadata.as_option_mut().unwrap().session_id = Some("changed".into());
+    assert_eq!(
+        original.session_metadata.session_id.as_deref(),
+        Some("fixture-session")
+    );
+    cloned.clone_from(&original);
+    assert_eq!(cloned, original);
+}
+
+#[test]
+fn media_message_clone_preserves_nested_data_without_aliasing() {
+    let mut context = wa::ContextInfo::default();
+    context.stanza_id = Some("fixture-stanza".into());
+    let mut image = wa::message::ImageMessage::default();
+    image.caption = Some("fixture-image".into());
+    image.jpeg_thumbnail = Some(vec![1, 2, 3]);
+    image.context_info = Some(context).into();
+    let mut message = wa::Message::default();
+    message.image_message = Some(image).into();
+
+    let encoded = message.encode_to_vec();
+    let mut cloned = message.clone();
+    assert_eq!(cloned, message);
+    assert_eq!(cloned.encode_to_vec(), encoded);
+    cloned
+        .image_message
+        .as_option_mut()
+        .unwrap()
+        .context_info
+        .as_option_mut()
+        .unwrap()
+        .stanza_id = Some("changed".into());
+    assert_eq!(
+        message.image_message.context_info.stanza_id.as_deref(),
+        Some("fixture-stanza")
+    );
 }
 
 #[test]

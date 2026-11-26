@@ -234,13 +234,39 @@ impl KeyPair {
         }
     }
     pub fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Self {
+        use crate::curve::montgomery::MontgomeryPoint;
         let mut raw = zeroize::Zeroizing::new([0; 32]);
-        rng.fill_bytes(raw.as_mut_slice());
+        Self::fill_private_key(rng, &mut raw);
+        let public = MontgomeryPoint::mul_base_clamped(*raw).to_bytes();
+        Self::new(PublicKey(public), PrivateKey::from_raw(*raw))
+    }
+
+    /// Generates independent key pairs in RNG order with one field inversion per batch.
+    /// The returned keys and intermediate buffers use stack space proportional to `N`.
+    /// Generate large key pools with repeated small batches to bound stack usage.
+    pub fn generate_batch<const N: usize>(rng: &mut impl CryptoRng) -> [Self; N] {
+        use crate::curve::montgomery::MontgomeryPoint;
+        if N < 2 {
+            return core::array::from_fn(|_| Self::generate(rng));
+        }
+        let mut private = zeroize::Zeroizing::new([[0; 32]; N]);
+        for raw in private.iter_mut() {
+            Self::fill_private_key(rng, raw);
+        }
+
+        let public = MontgomeryPoint::mul_base_clamped_batch(&private);
+        core::array::from_fn(|i| {
+            Self::new(
+                PublicKey(public[i].to_bytes()),
+                PrivateKey::from_raw(private[i]),
+            )
+        })
+    }
+
+    fn fill_private_key(rng: &mut impl CryptoRng, raw: &mut [u8; 32]) {
+        rng.fill_bytes(raw);
         raw[0] &= 248;
         raw[31] = (raw[31] & 127) | 64;
-        let public =
-            curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped(*raw).to_bytes();
-        Self::new(PublicKey(public), PrivateKey::from_raw(*raw))
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -289,12 +315,11 @@ impl IdentityKeyPair {
 /// Decompresses the public point once for repeated XEdDSA checks.
 #[derive(Clone, Debug)]
 pub struct PreparedVerifyingKey {
-    point: curve25519_dalek::edwards::EdwardsPoint,
-    encoding: [u8; 32],
+    point: crate::curve::PreparedPoint,
 }
 impl PreparedVerifyingKey {
     pub fn new(public: &PublicKey) -> Result<Self> {
-        use curve25519_dalek::montgomery::MontgomeryPoint;
+        use crate::curve::montgomery::MontgomeryPoint;
         let point = MontgomeryPoint(public.0);
         let p0 = point.to_edwards(0).ok_or(CurveError::InvalidKey)?;
         if p0.is_small_order() {
@@ -307,50 +332,22 @@ impl PreparedVerifyingKey {
             return Err(CurveError::InvalidKey);
         }
         Ok(Self {
-            point: p0,
-            encoding: p0.compress().to_bytes(),
+            point: crate::curve::PreparedPoint::new(&p0),
         })
     }
     pub fn verify_signature(&self, message: &[u8], signature: &[u8]) -> bool {
-        use curve25519_dalek::{edwards::EdwardsPoint, scalar::Scalar};
-        use sha2::{Digest, Sha512};
-        use subtle::ConstantTimeEq;
-        let Ok(sig) = <&[u8; 64]>::try_from(signature) else {
+        let Some(signature) = crate::curve::ParsedSignature::parse(signature) else {
             return false;
         };
-        let mut s = [0; 32];
-        s.copy_from_slice(&sig[32..]);
-        s[31] &= 127;
-        if s[31] & 224 != 0 {
-            return false;
-        }
-        let negative;
-        let point = if sig[63] & 128 != 0 {
-            negative = -self.point;
-            &negative
-        } else {
-            &self.point
-        };
-        let mut encoding = self.encoding;
-        encoding[31] |= sig[63] & 128;
-        let mut h = Sha512::new();
-        h.update(&sig[..32]);
-        h.update(encoding);
-        h.update(message);
-        let h = Scalar::from_bytes_mod_order_wide(&h.finalize().into());
-        let r = EdwardsPoint::vartime_double_scalar_mul_basepoint(
-            &-h,
-            point,
-            &Scalar::from_bytes_mod_order(s),
-        )
-        .compress();
-        bool::from(r.as_bytes().ct_eq(&sig[..32]))
+        let mut encoding = self.point.encoding();
+        encoding[31] |= signature.sign() << 7;
+        crate::curve::verify_prepared(&self.point, &encoding, message, &signature)
     }
 }
 /// Keeps the normalized scalar and Edwards encoding for repeated signing.
 #[derive(Clone)]
 pub struct PreparedSigningKey {
-    scalar: curve25519_dalek::scalar::Scalar,
+    scalar: crate::curve::scalar::Scalar,
     public: [u8; 32],
 }
 impl Drop for PreparedSigningKey {
@@ -369,7 +366,7 @@ impl PreparedSigningKey {
     }
     #[inline]
     fn prepare(private: &[u8; 32]) -> Self {
-        use curve25519_dalek::{edwards::EdwardsPoint, scalar::Scalar};
+        use crate::curve::{edwards::EdwardsPoint, scalar::Scalar};
         use subtle::{Choice, ConditionallySelectable};
         let mut raw = zeroize::Zeroizing::new(*private);
         raw[0] &= 248;
@@ -394,30 +391,14 @@ impl PreparedSigningKey {
         message: &[u8],
         rng: &mut dyn RandomSource,
     ) -> crate::engine::Result<[u8; 64]> {
-        use curve25519_dalek::{edwards::EdwardsPoint, scalar::Scalar};
-        use sha2::{Digest, Sha512};
         let mut random = zeroize::Zeroizing::new([0; 64]);
         rng.fill(random.as_mut_slice())?;
-        let mut domain = [255; 32];
-        domain[0] = 254;
-        let mut h = Sha512::new();
-        h.update(domain);
-        h.update(self.scalar.as_bytes());
-        h.update(message);
-        h.update(random.as_slice());
-        let digest = zeroize::Zeroizing::new(<[u8; 64]>::from(h.finalize()));
-        let nonce = zeroize::Zeroizing::new(Scalar::from_bytes_mod_order_wide(&digest));
-        let r = EdwardsPoint::mul_base(&nonce).compress();
-        let mut h = Sha512::new();
-        h.update(r.as_bytes());
-        h.update(self.public);
-        h.update(message);
-        let challenge = Scalar::from_bytes_mod_order_wide(&h.finalize().into());
-        let s = *nonce + challenge * self.scalar;
-        let mut signature = [0; 64];
-        signature[..32].copy_from_slice(r.as_bytes());
-        signature[32..].copy_from_slice(s.as_bytes());
-        Ok(signature)
+        Ok(crate::curve::sign(
+            &self.scalar,
+            &self.public,
+            message,
+            &random,
+        ))
     }
 }
 impl PrivateKey {
@@ -444,6 +425,26 @@ impl From<KeyPair> for IdentityKeyPair {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn batch_generation_matches_single_key_generation() {
+        use rand::{SeedableRng, rngs::StdRng};
+
+        let mut batch_rng = StdRng::from_seed([37; 32]);
+        let mut single_rng = StdRng::from_seed([37; 32]);
+        assert_eq!(KeyPair::generate_batch::<0>(&mut batch_rng), []);
+        assert_eq!(
+            KeyPair::generate_batch::<1>(&mut batch_rng),
+            [KeyPair::generate(&mut single_rng)]
+        );
+        for _ in 0..16 {
+            let batch = KeyPair::generate_batch::<8>(&mut batch_rng);
+            assert_eq!(
+                batch,
+                core::array::from_fn(|_| KeyPair::generate(&mut single_rng))
+            );
+        }
+    }
+
     fn signed_fixture() -> (PublicKey, [u8; 64]) {
         use rand::SeedableRng;
         let private = PrivateKey::deserialize(&[7; 32]).unwrap();
@@ -474,7 +475,7 @@ mod tests {
         high_bit[31] |= 128;
         let mut invalid = vec![p, p_plus_one, high_bit, [0; 32], one, minus_one];
         invalid.extend(
-            curve25519_dalek::constants::EIGHT_TORSION
+            crate::curve::EIGHT_TORSION
                 .iter()
                 .map(|point| point.to_montgomery().to_bytes()),
         );
@@ -525,6 +526,69 @@ mod tests {
         assert_eq!(unreduced[63] & 0xe0, 0);
         assert!(public.verify_signature(b"synthetic", &unreduced));
         assert!(prepared.verify_signature(b"synthetic", &unreduced));
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn prepared_verifying_key_is_no_larger_than_point_and_encoding() {
+        // One is cached per sender key, so retained memory scales with it.
+        assert!(
+            size_of::<PreparedVerifyingKey>()
+                <= size_of::<crate::curve::edwards::EdwardsPoint>() + 32
+        );
+    }
+
+    #[test]
+    fn prepared_verification_matches_ordinary_verification() {
+        use rand::SeedableRng;
+        let mut random = rand::rngs::StdRng::from_seed([23; 32]);
+        let mut signs = [0usize; 2];
+        for round in 0..64u8 {
+            let pair = KeyPair::generate(&mut random);
+            let prepared = pair.public_key.prepare_verifying_key().unwrap();
+            let message = vec![round; usize::from(round) * 7];
+            let signing = PreparedSigningKey::new(&pair.private_key);
+            for sign in [0u8, 1, 0, 1] {
+                let mut randomness = [0; 64];
+                random.fill_bytes(&mut randomness);
+                // Signal's signer always transports sign 0. Sign 1 signs as
+                // -A, the encoding older XEdDSA implementations could emit.
+                let signature = if sign == 0 {
+                    crate::curve::sign(&signing.scalar, &signing.public, &message, &randomness)
+                } else {
+                    let mut public = signing.public;
+                    public[31] |= 0x80;
+                    let mut signature =
+                        crate::curve::sign(&-signing.scalar, &public, &message, &randomness);
+                    signature[63] |= 0x80;
+                    signature
+                };
+                signs[usize::from(signature[63] >> 7)] += 1;
+                assert!(pair.public_key.verify_signature(&message, &signature));
+                assert!(prepared.verify_signature(&message, &signature));
+                let mut changed_message = message.clone();
+                changed_message.push(1);
+                let mut changed_r = signature;
+                changed_r[usize::from(round) % 32] ^= 1;
+                let mut changed_s = signature;
+                changed_s[32 + usize::from(round) % 31] ^= 1;
+                let mut changed_sign = signature;
+                changed_sign[63] ^= 0x80;
+                for (message, signature) in [
+                    (&changed_message, &signature),
+                    (&message, &changed_r),
+                    (&message, &changed_s),
+                    (&message, &changed_sign),
+                ] {
+                    assert_eq!(
+                        prepared.verify_signature(message, signature),
+                        pair.public_key.verify_signature(message, signature)
+                    );
+                    assert!(!prepared.verify_signature(message, signature));
+                }
+            }
+        }
+        assert!(signs.iter().all(|&count| count > 0), "{signs:?}");
     }
 
     #[test]

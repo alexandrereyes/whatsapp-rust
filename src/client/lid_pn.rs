@@ -12,7 +12,6 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use anyhow::Result;
 use log::debug;
 use wacore::iq::usync::LidQuerySpec;
 use wacore::store::traits::{LidPnMappingEntry, SignalStore};
@@ -20,6 +19,56 @@ use wacore_binary::Jid;
 
 use super::Client;
 use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+
+/// Failure while recording or persisting LID and phone-number mappings.
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum MappingLearningError {
+    #[error("client ownership unavailable during mapping persistence")]
+    ClientUnavailable,
+    #[error("owned mapping learning worker stopped")]
+    WorkerStopped,
+    #[error("single mapping persistence received multiple rows")]
+    InvalidSingleBatch,
+    #[error("persisting LID-PN mapping: {0}")]
+    StoreSingle(#[source] MappingStoreError),
+    #[error("persisting LID-PN mapping batch: {0}")]
+    StoreBatch(#[source] MappingStoreError),
+}
+
+/// Storage failure while persisting a LID-to-phone-number mapping.
+#[derive(Debug)]
+pub struct MappingStoreError(Box<wacore::store::error::StoreError>);
+
+impl MappingStoreError {
+    pub(crate) fn new(error: wacore::store::error::StoreError) -> Self {
+        Self(Box::new(error))
+    }
+
+    /// The backend error retained by the mapping operation.
+    pub fn store_error(&self) -> &wacore::store::error::StoreError {
+        self.0.as_ref()
+    }
+}
+
+impl std::fmt::Display for MappingStoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self.store_error(), f)
+    }
+}
+
+impl std::error::Error for MappingStoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.store_error())
+    }
+}
+
+impl std::fmt::Debug for MappingLearningError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
 
 /// Exclusive upper bound for the device-id range we iterate when migrating
 /// PN→LID. WhatsApp's protocol caps companion devices well below this, but
@@ -142,7 +191,7 @@ impl Client {
             err(Debug)
         )
     )]
-    pub(crate) async fn warm_up_lid_pn_cache(&self) -> Result<(), anyhow::Error> {
+    pub(crate) async fn warm_up_lid_pn_cache(&self) -> wacore::store::error::Result<()> {
         let _startup = self.lid_pn_cache.warm_up_guard();
         let backend = self.persistence_manager.backend();
         let entries = backend.get_all_lid_mappings().await?;
@@ -190,7 +239,7 @@ impl Client {
         lid: &str,
         phone_number: &str,
         source: LearningSource,
-    ) -> Result<()> {
+    ) -> Result<(), MappingLearningError> {
         self.learn_lid_pn_mappings_owned(
             vec![(lid.to_owned(), phone_number.to_owned())],
             source,
@@ -209,7 +258,7 @@ impl Client {
         &self,
         mappings: Vec<(String, String)>,
         source: LearningSource,
-    ) -> Result<usize> {
+    ) -> Result<usize, MappingLearningError> {
         let batch = self
             .learn_lid_pn_mappings_owned(mappings, source, false, true)
             .await?;
@@ -319,7 +368,7 @@ impl Client {
         source: LearningSource,
         is_offline: bool,
         guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
-    ) -> Result<()> {
+    ) -> Result<(), MappingLearningError> {
         let outcome = self
             .record_lid_pn_batch_in_memory_guarded(mappings, source, guard)
             .await;
@@ -561,16 +610,14 @@ impl Client {
         source: LearningSource,
         single: bool,
         migrate_in_worker: bool,
-    ) -> Result<PersistedMappingBatch> {
+    ) -> Result<PersistedMappingBatch, MappingLearningError> {
         // Durable callers must evaluate the skip under the same mutation scope
         // as record + ACK. Separate cache reads can straddle an ownership change.
         let client = self
             .self_weak
             .get()
             .and_then(|weak| weak.upgrade())
-            .ok_or_else(|| {
-                anyhow::anyhow!("client ownership unavailable during mapping persistence")
-            })?;
+            .ok_or(MappingLearningError::ClientUnavailable)?;
         client
             .spawn_owned_lid_pn_learning(
                 mappings,
@@ -583,7 +630,7 @@ impl Client {
                 None,
             )
             .await
-            .map_err(|_| anyhow::anyhow!("owned mapping learning worker stopped"))?
+            .map_err(|_| MappingLearningError::WorkerStopped)?
     }
 
     /// Receive raw observations, not entries that were registered before the
@@ -594,7 +641,8 @@ impl Client {
         source: LearningSource,
         mode: MappingLearningMode,
         recorded: Option<futures::channel::oneshot::Sender<()>>,
-    ) -> futures::channel::oneshot::Receiver<Result<PersistedMappingBatch>> {
+    ) -> futures::channel::oneshot::Receiver<Result<PersistedMappingBatch, MappingLearningError>>
+    {
         let client = Arc::clone(self);
         let (finished, completion) = futures::channel::oneshot::channel();
         self.runtime.spawn_detached(Box::pin(async move {
@@ -614,7 +662,7 @@ impl Client {
         source: LearningSource,
         mode: MappingLearningMode,
         recorded: Option<futures::channel::oneshot::Sender<()>>,
-    ) -> Result<PersistedMappingBatch> {
+    ) -> Result<PersistedMappingBatch, MappingLearningError> {
         let guard = self.lid_pn_cache.lock_mutation().await;
         let mut token_repairs = Vec::new();
         // Explicit durable re-learns repair legacy token rows. Background
@@ -667,9 +715,7 @@ impl Client {
         entries: Vec<LidPnEntry>,
         single: bool,
         _guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
-    ) -> Result<Vec<LidPnMappingEntry>> {
-        use anyhow::anyhow;
-
+    ) -> Result<Vec<LidPnMappingEntry>, MappingLearningError> {
         // The storage row copies `lid`/`phone_number` into `String`s because
         // `LidPnMappingEntry` is a `String` type; the cache's persisted marker
         // keeps sharing the entry's `Arc<str>` pair instead.
@@ -689,19 +735,20 @@ impl Client {
         }
         let backend = self.persistence_manager.backend();
         if single {
-            anyhow::ensure!(
-                storage.len() == 1,
-                "single mapping persistence received multiple rows"
-            );
+            if storage.len() != 1 {
+                return Err(MappingLearningError::InvalidSingleBatch);
+            }
             backend
                 .put_lid_mapping(&storage[0])
                 .await
-                .map_err(|e| anyhow!("persisting LID-PN mapping: {e}"))?;
+                .map_err(|error| {
+                    MappingLearningError::StoreSingle(MappingStoreError::new(error))
+                })?;
         } else {
             backend
                 .put_lid_mappings(&storage)
                 .await
-                .map_err(|e| anyhow!("persisting LID-PN mapping batch: {e}"))?;
+                .map_err(|error| MappingLearningError::StoreBatch(MappingStoreError::new(error)))?;
         }
 
         for entry in &entries {
@@ -1008,20 +1055,28 @@ impl Client {
     /// Swap a JID's namespace between PN and LID, preserving device/agent/integrator.
     /// Returns `None` if no mapping exists or the JID is neither PN nor LID.
     pub(crate) async fn swap_pn_lid_namespace(&self, jid: &Jid) -> Option<Jid> {
-        if jid.is_lid() {
+        if jid.server.is_lid_family() {
             let pn_user = self.lid_pn_cache.get_phone_number(&jid.user).await?;
             Some(Jid {
                 user: pn_user.into(),
-                server: wacore_binary::Server::Pn,
+                server: if jid.server == wacore_binary::Server::HostedLid {
+                    wacore_binary::Server::Hosted
+                } else {
+                    wacore_binary::Server::Pn
+                },
                 device: jid.device,
                 agent: jid.agent,
                 integrator: jid.integrator,
             })
-        } else if jid.is_pn() {
+        } else if jid.server.is_pn_family() {
             let lid_user = self.lid_pn_cache.get_current_lid(&jid.user).await?;
             Some(Jid {
                 user: lid_user,
-                server: wacore_binary::Server::Lid,
+                server: if jid.server == wacore_binary::Server::Hosted {
+                    wacore_binary::Server::HostedLid
+                } else {
+                    wacore_binary::Server::Lid
+                },
                 device: jid.device,
                 agent: jid.agent,
                 integrator: jid.integrator,
@@ -1040,7 +1095,7 @@ impl Client {
         pn: &str,
         lid: &str,
         _guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
-    ) -> Result<bool> {
+    ) -> wacore::store::error::Result<bool> {
         let forward = self.lid_pn_cache.get_current_lid(pn).await;
         let reverse = self.lid_pn_cache.get_phone_number(lid).await;
         if forward.as_deref().is_some_and(|current| current != lid)
@@ -1192,12 +1247,28 @@ impl Client {
 
         let mut outcome = crate::features::SignalSessionMigration::default();
 
-        for device_id in 0..MIGRATION_DEVICE_RANGE {
+        // The alias changes both session namespaces. Reuse the same account,
+        // device and mapping fences for each scope; never borrow an ordinary
+        // ratchet when a status session is absent.
+        for (device_id, status_scope) in
+            (0..MIGRATION_DEVICE_RANGE).flat_map(|id| [(id, false), (id, true)])
+        {
             let pn_jid = from.with_device(device_id);
             let lid_jid = to.with_device(device_id);
 
-            let pn_proto = pn_jid.to_protocol_address();
-            let lid_proto = lid_jid.to_protocol_address();
+            let mut pn_proto = pn_jid.to_protocol_address();
+            let mut lid_proto = lid_jid.to_protocol_address();
+            if status_scope {
+                let (Some(scoped_pn), Some(scoped_lid)) = (
+                    wacore::types::jid::status_session_address(&pn_proto),
+                    wacore::types::jid::status_session_address(&lid_proto),
+                ) else {
+                    // Hosted addresses have no status-session namespace.
+                    continue;
+                };
+                pn_proto = scoped_pn;
+                lid_proto = scoped_lid;
+            }
 
             // Include both account anchors for companion writes: recovery
             // must not publish new trust while this iteration retains old
@@ -1211,6 +1282,20 @@ impl Client {
             keys.sort_unstable_by(wacore::types::jid::cmp_for_lock_order);
             keys.dedup_by(|a, b| wacore::types::jid::cmp_for_lock_order(a, b).is_eq());
             let _guards = self.session_guards_for(&keys).await;
+            // Receive acquires account anchors before the selected scoped
+            // ratchet. Keep that order, then order both alias ratchets alike
+            // in either migration direction. Primary decrypts hold only these
+            // scoped mutexes, so ordinary account guards cannot replace them.
+            let mut scoped_guards = Vec::new();
+            if status_scope {
+                let mut addresses = vec![&pn_proto, &lid_proto];
+                addresses.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+                addresses.dedup_by(|a, b| a.as_str() == b.as_str());
+                for address in addresses {
+                    let mutex = self.session_lock_for(address.as_str()).await;
+                    scoped_guards.push(mutex.lock_arc().await);
+                }
+            }
 
             // Session -> mapping is publication's lock order. Hold ownership
             // through both the session and identity transfer, not just device0.
@@ -1375,7 +1460,10 @@ impl Client {
     /// Backend errors are propagated — callers can distinguish "no mapping"
     /// (`Ok(None)`) from "lookup failed" (`Err(_)`).
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.session.get_lid_pn_entry", level = "trace", skip_all, fields(peer = %jid.observe()), err(Debug)))]
-    pub async fn get_lid_pn_entry(&self, jid: &Jid) -> Result<Option<LidPnEntry>> {
+    pub async fn get_lid_pn_entry(
+        &self,
+        jid: &Jid,
+    ) -> wacore::store::error::Result<Option<LidPnEntry>> {
         let is_lid = if jid.server.is_lid_family() {
             true
         } else if jid.server.is_pn_family() {
@@ -1391,7 +1479,7 @@ impl Client {
         &self,
         user: &str,
         is_lid: bool,
-    ) -> Result<Option<LidPnEntry>> {
+    ) -> wacore::store::error::Result<Option<LidPnEntry>> {
         let hit = if is_lid {
             self.lid_pn_cache.get_entry_by_lid(user).await
         } else {
@@ -1422,7 +1510,11 @@ impl Client {
     /// suffixes and resolving PN/LID aliases through the canonical mapping
     /// cache-aside path. Hosted namespaces belong to their corresponding PN or
     /// LID family; unrelated namespaces only match exactly.
-    pub(crate) async fn jids_share_user_identity(&self, left: &Jid, right: &Jid) -> Result<bool> {
+    pub(crate) async fn jids_share_user_identity(
+        &self,
+        left: &Jid,
+        right: &Jid,
+    ) -> wacore::store::error::Result<bool> {
         if left.is_same_chat_as(right) {
             return Ok(true);
         }
@@ -1661,6 +1753,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(result.is_err(), fail_after_ack);
+            if let Err(error) = &result {
+                assert!(matches!(error, MappingLearningError::StoreBatch(_)));
+                assert!(std::error::Error::source(error).is_some());
+            }
             assert_eq!(
                 client.lid_pn_cache.is_persisted(phone, lid).await,
                 !fail_after_ack
@@ -3808,6 +3904,85 @@ mod tests {
     /// still exclude identity recovery under both primary account locks.
     #[tokio::test]
     async fn companion_migration_holds_both_primary_fences_while_retaining_old_state() {
+        for status_scope in [false, true] {
+            check_companion_migration_fences(status_scope).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn primary_status_migration_waits_for_each_scoped_session_lock() {
+        use wacore::types::jid::JidExt as _;
+        for lock_source in [false, true] {
+            let client =
+                crate::test_utils::create_test_client_with_name("scoped_migration_lock").await;
+            let phone = Jid::pn("12025550197");
+            let lid = Jid::lid("100000000000197");
+            let source =
+                wacore::types::jid::status_session_address(&phone.to_protocol_address()).unwrap();
+            let target =
+                wacore::types::jid::status_session_address(&lid.to_protocol_address()).unwrap();
+            let backend = client
+                .persistence_manager
+                .get_device_snapshot()
+                .backend
+                .clone();
+            backend
+                .put_session(source.as_str(), &tagged_session_blob(4242))
+                .await
+                .unwrap();
+            let mutex = client
+                .session_lock_for(if lock_source {
+                    source.as_str()
+                } else {
+                    target.as_str()
+                })
+                .await;
+            let guard = mutex.lock().await;
+            let baseline = Arc::strong_count(&mutex);
+            let mut migration = Box::pin(client.migrate_signal_sessions(&phone, &lid));
+            tokio::select! {
+                result = migration.as_mut() => panic!("migration bypassed a scoped lock: {result:?}"),
+                () = crate::test_utils::wait_for_lock_waiter(&mutex, baseline) => {}
+            }
+            assert!(
+                backend
+                    .get_session(source.as_str())
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                backend
+                    .get_session(target.as_str())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            drop(guard);
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), migration)
+                .await
+                .unwrap();
+            assert_eq!(outcome.migrated, 1);
+            client.signal_cache.flush(backend.as_ref()).await.unwrap();
+            assert!(
+                backend
+                    .get_session(source.as_str())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                backend
+                    .get_session(target.as_str())
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            client.signal_shutdown_sync();
+        }
+    }
+
+    async fn check_companion_migration_fences(status_scope: bool) {
         use crate::store::release::tests::ProbeBackend;
         use wacore::types::jid::JidExt as _;
         let (mut probe, _) = ProbeBackend::new();
@@ -3818,12 +3993,15 @@ mod tests {
         probe.gate_method = "after:get_session";
         let phone = Jid::pn("12025550198");
         let lid = Jid::lid("100000000000198");
+        let ordinary = phone.with_device(1).to_protocol_address();
+        let address = if status_scope {
+            wacore::types::jid::status_session_address(&ordinary).unwrap()
+        } else {
+            ordinary
+        };
         probe
             .backend
-            .put_session(
-                phone.with_device(1).to_protocol_address().as_str(),
-                &tagged_session_blob(4242),
-            )
+            .put_session(address.as_str(), &tagged_session_blob(4242))
             .await
             .unwrap();
         let (client, _) =
@@ -3839,12 +4017,15 @@ mod tests {
                     .await
             })
         };
-        // Device 0 first, then device 1 with an old session retained by I/O.
-        tokio::time::timeout(std::time::Duration::from_secs(5), arrived.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        release.send(()).await.unwrap();
+        // Pass both device-0 scopes, and the ordinary device-1 slot when
+        // observing a scoped companion. Stop with its source record retained.
+        for _ in 0..if status_scope { 3 } else { 2 } {
+            tokio::time::timeout(std::time::Duration::from_secs(5), arrived.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            release.send(()).await.unwrap();
+        }
         tokio::time::timeout(std::time::Duration::from_secs(5), arrived.recv())
             .await
             .unwrap()
@@ -3858,7 +4039,7 @@ mod tests {
                 "recovery cannot publish while companion migration retains old state"
             );
         }
-        for _ in 0..MIGRATION_DEVICE_RANGE {
+        for _ in 0..2 * MIGRATION_DEVICE_RANGE {
             release.send(()).await.unwrap();
         }
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), migration)

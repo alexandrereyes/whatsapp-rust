@@ -79,7 +79,7 @@ impl ClientBuild {
 }
 
 /// A validated client-construction failure.
-#[derive(Debug, Error)]
+#[derive(Error)]
 #[non_exhaustive]
 pub enum ClientBuilderError {
     #[error("invalid mobile session configuration: {0}")]
@@ -129,15 +129,22 @@ pub enum ClientBuilderError {
     #[cfg(feature = "client-lifecycle")]
     #[cfg_attr(docsrs, doc(cfg(feature = "client-lifecycle")))]
     #[error("client lifecycle installation failed: {0}")]
-    LifecycleInstall(#[source] anyhow::Error),
+    LifecycleInstall(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[cfg(feature = "plugins")]
     #[cfg_attr(docsrs, doc(cfg(feature = "plugins")))]
     #[error("plugin host installation failed: {0}")]
-    PluginInstall(#[source] anyhow::Error),
+    PluginInstall(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[cfg(feature = "plugins")]
     #[cfg_attr(docsrs, doc(cfg(feature = "plugins")))]
     #[error("invalid plugin plan: {0}")]
     PluginPlan(#[from] PluginPlanError),
+}
+
+impl std::fmt::Debug for ClientBuilderError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 /// Shared runtime, cache and sync configuration for both construction facades.
@@ -382,15 +389,11 @@ impl ClientBuilder {
     /// Register a handler for one encrypted payload type before the client starts.
     /// The last registration for the same type wins. Custom handlers take
     /// precedence over built-in handlers; the registry is frozen at build time.
-    pub fn with_enc_handler<H>(mut self, payload_type: impl Into<String>, handler: H) -> Self
+    pub fn with_enc_handler<H>(self, payload_type: impl Into<String>, handler: H) -> Self
     where
         H: EncHandler + 'static,
     {
-        self.extensions_mut()
-            .custom_enc_handlers
-            .get_or_insert_default()
-            .insert(payload_type.into(), Arc::new(handler));
-        self
+        self.with_enc_handler_arc(payload_type, Arc::new(handler))
     }
 
     /// Register an already-shared encrypted payload handler, preserving its Arc
@@ -428,12 +431,11 @@ impl ClientBuilder {
 
     /// Persist each complete group notification before effects and ACK.
     /// See [`GroupNotificationDurabilityHook`] for cancellation and replay limits.
-    pub fn with_group_notification_durability_hook<Gh>(mut self, hook: Gh) -> Self
+    pub fn with_group_notification_durability_hook<Gh>(self, hook: Gh) -> Self
     where
         Gh: GroupNotificationDurabilityHook + 'static,
     {
-        self.extensions_mut().group_notification_durability_hook = Some(Arc::new(hook));
-        self
+        self.with_group_notification_durability_hook_arc(Arc::new(hook))
     }
 
     /// Register an already-shared hook. The last registration wins.
@@ -447,12 +449,11 @@ impl ClientBuilder {
 
     /// Retain self-sent history notifications and chunks before ACK/receipt.
     /// See [`HistorySyncDurabilityHook`] for backend requirements and replay.
-    pub fn with_history_sync_durability_hook<H>(mut self, hook: H) -> Self
+    pub fn with_history_sync_durability_hook<H>(self, hook: H) -> Self
     where
         H: HistorySyncDurabilityHook + 'static,
     {
-        self.extensions_mut().history_sync_durability_hook = Some(Arc::new(hook));
-        self
+        self.with_history_sync_durability_hook_arc(Arc::new(hook))
     }
 
     /// Register a shared history recovery hook. The last registration wins.
@@ -466,12 +467,11 @@ impl ClientBuilder {
 
     /// Await history capture before its receipt, independently of message durability.
     /// See [`HistorySyncCaptureHook`] for input, cancellation and replay limits.
-    pub fn with_history_sync_capture_hook<H>(mut self, hook: H) -> Self
+    pub fn with_history_sync_capture_hook<H>(self, hook: H) -> Self
     where
         H: HistorySyncCaptureHook + 'static,
     {
-        self.extensions_mut().history_sync_capture_hook = Some(Arc::new(hook));
-        self
+        self.with_history_sync_capture_hook_arc(Arc::new(hook))
     }
 
     /// Register an already-shared capture hook, preserving its Arc identity.
@@ -486,12 +486,11 @@ impl ClientBuilder {
 
     /// Register a synchronous policy that can reject inbound history-sync
     /// notifications before they create history-sync work.
-    pub fn with_history_sync_admission<A>(mut self, admission: A) -> Self
+    pub fn with_history_sync_admission<A>(self, admission: A) -> Self
     where
         A: HistorySyncAdmission + 'static,
     {
-        self.extensions_mut().history_sync_admission = Some(Arc::new(admission));
-        self
+        self.with_history_sync_admission_arc(Arc::new(admission))
     }
 
     /// Register an already-shared history-sync admission policy.
@@ -535,12 +534,11 @@ impl ClientBuilder {
 
     /// Pace first and reconnect run-loop dials with a synchronous host policy.
     /// See [`ConnectAdmission`] for cancellation and reservation limits.
-    pub fn with_connect_admission<A>(mut self, admission: A) -> Self
+    pub fn with_connect_admission<A>(self, admission: A) -> Self
     where
         A: ConnectAdmission + 'static,
     {
-        self.extensions_mut().connect_admission = Some(Arc::new(admission));
-        self
+        self.with_connect_admission_arc(Arc::new(admission))
     }
 
     /// Share a host's dial budget across clients. Manual `connect()` is unaffected.
@@ -565,12 +563,15 @@ impl ClientBuilder {
     /// KB that cannot afford even the compressed frame plus the inflate state
     /// (~80 KB together) at the moment it arrives.
     ///
-    /// Turned off, every flag reads as its registry default, the value WA Web
+    /// Turned off, flags read as their registry defaults, the values WA Web
     /// itself uses before its first fetch: the server sees no `abt` request
     /// (whatsmeow never sends one) and accepts the client either way, but an
     /// account the server has 1:1-LID-migrated is not recognised as such from
     /// the props (`lid_one_on_one_migration_enabled` defaults to off), and
     /// privacy-token and trusted-contact-token gates run on their defaults.
+    /// Status messages whose Signal session depends on props wait for a known
+    /// catalog instead of assuming a namespace. Call `Client::fetch_props`
+    /// manually before receiving those messages when automatic fetch is off.
     pub fn with_ab_props_fetch(mut self, enabled: bool) -> Self {
         self.options.ab_props_fetch = enabled;
         self
@@ -969,13 +970,13 @@ impl ClientBuilder {
                 client.shutdown_lifecycle().await;
                 #[cfg(feature = "plugins")]
                 if client.plugin_host.is_some() {
-                    return Err(ClientBuilderError::PluginInstall(anyhow::anyhow!(
-                        "client shutdown raced plugin publication"
-                    )));
+                    return Err(ClientBuilderError::PluginInstall(
+                        "client shutdown raced plugin publication".into(),
+                    ));
                 }
-                return Err(ClientBuilderError::LifecycleInstall(anyhow::anyhow!(
-                    "client shutdown raced lifecycle activation"
-                )));
+                return Err(ClientBuilderError::LifecycleInstall(
+                    "client shutdown raced lifecycle activation".into(),
+                ));
             }
         }
         #[cfg(feature = "client-lifecycle")]
@@ -984,6 +985,8 @@ impl ClientBuilder {
     }
 }
 
+#[cold]
+#[inline(never)]
 async fn probe_durability_backend(
     backend: &Arc<dyn crate::store::traits::Backend>,
     runtime: &Arc<dyn Runtime>,
@@ -1003,6 +1006,8 @@ async fn probe_durability_backend(
     })?
 }
 
+#[cold]
+#[inline(never)]
 async fn probe_durability_backend_owned(
     backend: &Arc<dyn crate::store::traits::Backend>,
 ) -> Result<(), ClientBuilderError> {
@@ -1256,7 +1261,7 @@ mod tests {
                 Arc<dyn crate::transport::Transport>,
                 async_channel::Receiver<crate::transport::TransportEvent>,
             ),
-            anyhow::Error,
+            crate::transport::TransportError,
         > {
             self.started
                 .send(())
@@ -1266,7 +1271,7 @@ mod tests {
                 .recv()
                 .await
                 .map_err(|_| anyhow::anyhow!("transport release closed"))?;
-            Err(anyhow::anyhow!("injected transport stop"))
+            Err("injected transport stop".into())
         }
     }
 
@@ -1275,7 +1280,10 @@ mod tests {
         fn install<'a>(
             &'a self,
             client: std::sync::Weak<Client>,
-        ) -> wacore::runtime::BoxFuture<'a, anyhow::Result<()>> {
+        ) -> wacore::runtime::BoxFuture<
+            'a,
+            Result<(), crate::client::extension_lifecycle::LifecycleError>,
+        > {
             Box::pin(async move {
                 let client = client
                     .upgrade()
@@ -1307,7 +1315,10 @@ mod tests {
         fn install<'a>(
             &'a self,
             client: std::sync::Weak<Client>,
-        ) -> wacore::runtime::BoxFuture<'a, anyhow::Result<()>> {
+        ) -> wacore::runtime::BoxFuture<
+            'a,
+            Result<(), crate::client::extension_lifecycle::LifecycleError>,
+        > {
             Box::pin(async move {
                 let client = client
                     .upgrade()
@@ -1341,14 +1352,17 @@ mod tests {
         fn install<'a>(
             &'a self,
             client: std::sync::Weak<Client>,
-        ) -> wacore::runtime::BoxFuture<'a, anyhow::Result<()>> {
+        ) -> wacore::runtime::BoxFuture<
+            'a,
+            Result<(), crate::client::extension_lifecycle::LifecycleError>,
+        > {
             Box::pin(async move {
                 assert_eq!(self.spawns.load(Ordering::SeqCst), 0);
                 *self
                     .installed_client
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(client);
-                Err(anyhow::anyhow!("injected install failure"))
+                Err("injected install failure".into())
             })
         }
     }
@@ -1554,7 +1568,7 @@ mod tests {
             _: &str,
             _: Option<waproto::whatsapp::message::HistorySyncType>,
             _: &[u8],
-        ) -> anyhow::Result<()> {
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Ok(())
         }
     }
@@ -1568,7 +1582,7 @@ mod tests {
             _: &crate::HistorySyncKey,
             _: &crate::HistorySyncMetadata<'_>,
             _: &[u8],
-        ) -> anyhow::Result<()> {
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Ok(())
         }
 
@@ -1577,7 +1591,7 @@ mod tests {
             _: &crate::HistorySyncKey,
             _: &crate::HistorySyncMetadata<'_>,
             _: &[u8],
-        ) -> anyhow::Result<()> {
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Ok(())
         }
     }
@@ -1634,7 +1648,7 @@ mod tests {
             &self,
             _: Arc<Client>,
             _: &[crate::types::events::InboundMessage],
-        ) -> anyhow::Result<()> {
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Ok(())
         }
     }
@@ -2276,7 +2290,10 @@ mod tests {
         fn install(
             &self,
             _client: std::sync::Weak<Client>,
-        ) -> wacore::runtime::BoxFuture<'_, anyhow::Result<()>> {
+        ) -> wacore::runtime::BoxFuture<
+            '_,
+            Result<(), crate::client::extension_lifecycle::LifecycleError>,
+        > {
             if !self.when_polled {
                 panic!("injected synchronous install panic");
             }

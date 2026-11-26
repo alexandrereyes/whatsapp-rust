@@ -57,6 +57,29 @@ struct LocalField {
 /// original wire numbers; either kind must stop on a future collision.
 const LOCAL_FIELDS: &[LocalField] = &[
     LocalField {
+        message: "Config",
+        name: "version",
+        number: 2,
+        kind: field_descriptor_proto::Type::TYPE_UINT32,
+        type_name: None,
+    },
+    LocalField {
+        message: "Field",
+        name: "notReportableMinVersion",
+        number: 3,
+        kind: field_descriptor_proto::Type::TYPE_UINT32,
+        type_name: None,
+    },
+    LocalField {
+        // An explicit chain deletion must not recover stale counters from a
+        // pre-device-address receive row, including after a later redistribution.
+        message: "SenderKeyRecordStructure",
+        name: "legacyReceiverRecoveryDisabled",
+        number: 102,
+        kind: field_descriptor_proto::Type::TYPE_BOOL,
+        type_name: None,
+    },
+    LocalField {
         // Local persisted retention policy for a bounded imported backlog.
         // Never alters the network forward-jump limit.
         message: "SessionStructure.Chain",
@@ -280,12 +303,24 @@ fn main() -> std::io::Result<()> {
         .compile()
         .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-    let generated = out_path.join("whatsapp.rs");
-    let source = std::fs::read_to_string(&generated)?;
-    let source = pin_clone::generate(&source).map_err(std::io::Error::other)?;
-    std::fs::write(generated, source)?;
-
-    let mut api = emission::finish(&out_path, "whatsapp", &fds)?;
+    let mut api = emission::finish(&out_path, "whatsapp", |suffix, file| {
+        if suffix.is_empty() {
+            pin_clone::apply(
+                file,
+                &[
+                    "Message",
+                    "ContextInfo",
+                    "BotMetadata",
+                    "message::VideoMessage",
+                    "message::ImageMessage",
+                    "message::InteractiveMessage",
+                    "message::ExtendedTextMessage",
+                ],
+            )
+            .map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    })?;
     api.extend(names::wire_api(&fds));
     let snapshot = api.iter().cloned().collect::<Vec<_>>().join("\n") + "\n";
     std::fs::write(out_path.join("api.snapshot"), snapshot)?;

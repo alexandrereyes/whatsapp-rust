@@ -17,7 +17,6 @@ crate-type = ["rlib"]
 test-util = []
 
 [dependencies]
-anyhow = { workspace = true }
 buffa = { workspace = true }
 bytes = { workspace = true }
 hkdf = { workspace = true }
@@ -28,6 +27,7 @@ thiserror = { workspace = true }
 wacore-binary = { workspace = true }
 wacore-libsignal = { workspace = true }
 waproto = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 divan = { workspace = true }

@@ -443,6 +443,9 @@ history_field_whitelist!(
                 request_location_message => is_unset,
                 bot_group_participant_message => is_unset,
                 request_location_update_message => is_unset,
+                vpc_request_message => is_unset,
+                instant_video_message => is_unset,
+                payment_details_message => is_unset,
             ]
 );
 
@@ -572,8 +575,11 @@ pub(crate) fn select_group_history_messages(
         }
     }
     let mut selected = newest.into_vec();
-    selected.sort_by_key(|std::cmp::Reverse((timestamp, index))| (*timestamp, *index));
-    let oldest_timestamp = selected.first()?.0.0;
+    // Web retrieves newest first and reverses the parsed bundle before chat
+    // insertion. Keep that wire order while retaining the oldest timestamp
+    // for metadata and retry-window checks.
+    selected.sort_unstable();
+    let oldest_timestamp = selected.last()?.0.0;
     let messages = selected
         .into_iter()
         .map(|std::cmp::Reverse((timestamp, index))| {
@@ -969,21 +975,21 @@ mod tests {
                 .key
                 .as_option()
                 .and_then(|key| key.id.as_deref()),
-            Some("newer")
+            Some("latest")
         );
         assert_eq!(
             selected.messages[1]
                 .key
                 .as_option()
                 .and_then(|key| key.id.as_deref()),
-            Some("latest")
+            Some("newer")
         );
-        assert_eq!(selected.messages[1].starred, None);
-        assert!(selected.messages[1].labels.is_empty());
-        assert_eq!(selected.messages[1].message_secret, None);
-        assert!(selected.messages[1].message_add_ons.is_empty());
+        assert_eq!(selected.messages[0].starred, None);
+        assert!(selected.messages[0].labels.is_empty());
+        assert_eq!(selected.messages[0].message_secret, None);
+        assert!(selected.messages[0].message_add_ons.is_empty());
         assert_eq!(
-            selected.messages[1]
+            selected.messages[0]
                 .message
                 .as_option()
                 .and_then(|message| message.message_context_info.as_option())
@@ -1056,7 +1062,7 @@ mod tests {
                     .unwrap_or_default()
             })
             .collect();
-        assert_eq!(ids, vec!["kept-2", "evicted"]);
+        assert_eq!(ids, vec!["evicted", "kept-2"]);
         assert_eq!(selected.oldest_timestamp, 950);
     }
 
@@ -1129,9 +1135,9 @@ mod tests {
 
     #[test]
     fn new_capture_message_fields_are_not_forwarded_as_plain_history_text() {
-        // conversation="x" plus an empty field 132 through 138. Presence of
+        // conversation="x" plus an empty field 132 through 141. Presence of
         // the new payload is enough to reject it from the text-only path.
-        for tag in [0xa2, 0xaa, 0xb2, 0xba, 0xc2, 0xca, 0xd2] {
+        for tag in [0xa2, 0xaa, 0xb2, 0xba, 0xc2, 0xca, 0xd2, 0xda, 0xe2, 0xea] {
             let content = waproto::codec::message_decode(&[0x0a, 1, b'x', tag, 8, 0]).unwrap();
             assert!(!is_shareable_history_text(&content));
         }
@@ -1186,7 +1192,9 @@ mod tests {
         assert_eq!(selected.oldest_timestamp, 950);
         assert_eq!(selected.messages.len(), 3);
         assert_eq!(selected.messages[0].message_timestamp, Some(950));
-        assert_eq!(selected.messages[0].key, archive[1].key);
+        assert_eq!(selected.messages[0].key, archive[4].key);
+        assert_eq!(selected.messages[1].key, archive[3].key);
+        assert_eq!(selected.messages[2].key, archive[1].key);
         let selected = select_group_history_messages(
             &group,
             &archive,

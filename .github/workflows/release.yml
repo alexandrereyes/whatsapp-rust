@@ -8,6 +8,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  SCCACHE_VERSION: 'v0.19.0'
   SCCACHE_GHA_ENABLED: "true"
   RUSTC_WRAPPER: "sccache"
 
@@ -33,7 +34,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-06-16
+          toolchain: 1.100.0
 
       - name: Extract and validate version
         id: version
@@ -48,6 +49,9 @@ jobs:
 
   validate-compatibility:
     name: Validate release contracts and packaged consumers
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/supply-chain.yml
     with:
       release-check: true
@@ -71,7 +75,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-06-16
+          toolchain: 1.100.0
 
       - name: Install cargo-release
         uses: taiki-e/install-action@v2
@@ -80,6 +84,8 @@ jobs:
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
+        with:
+          version: ${{ env.SCCACHE_VERSION }}
       - uses: Swatinem/rust-cache@v2
         with:
           cache-targets: "false"
@@ -102,7 +108,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-06-16
+          toolchain: 1.100.0
 
       - name: Create tag
         env:

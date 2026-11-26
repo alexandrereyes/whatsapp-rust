@@ -2,6 +2,47 @@ use std::str::FromStr;
 use wacore_binary::{Jid, JidExt};
 use waproto::whatsapp as wa;
 
+// Ordered FutureProofMessage fields shared with the send classifier. Each walk
+// handles device-sent, edits, and empty wrappers according to its own contract.
+macro_rules! for_each_classified_fp_wrapper {
+    ($callback:ident) => {
+        $callback!(ephemeral_message);
+        $callback!(view_once_message);
+        $callback!(view_once_message_v2);
+        $callback!(view_once_message_v2_extension);
+        $callback!(document_with_caption_message);
+        $callback!(group_mentioned_message);
+        $callback!(bot_invoke_message);
+        $callback!(associated_child_message);
+        $callback!(poll_creation_option_image_message);
+        $callback!(event_cover_image);
+        $callback!(group_status_message);
+        $callback!(group_status_message_v2);
+        $callback!(group_status_mention_message);
+        $callback!(status_add_yours);
+        $callback!(status_mention_message);
+        $callback!(question_message);
+        $callback!(question_reply_message);
+        $callback!(spoiler_message);
+        $callback!(lottie_sticker_message);
+        $callback!(audio_sticker_message);
+        $callback!(limit_sharing_message);
+        $callback!(newsletter_admin_profile_message);
+        $callback!(newsletter_admin_profile_message_v2);
+        $callback!(poll_creation_message_v4);
+        $callback!(bot_forwarded_message);
+    };
+}
+pub(crate) use for_each_classified_fp_wrapper;
+
+macro_rules! for_each_base_wrapper {
+    ($callback:ident) => {
+        $callback!(device_sent_message);
+        for_each_classified_fp_wrapper!($callback);
+        $callback!(edited_message);
+    };
+}
+
 /// Direct `Message` fields whose payload declares `ContextInfo` in the schema.
 /// The order preserves the helpers' first-carrier precedence; new carriers are
 /// appended. All direct carriers are included, even non-renderable bodies:
@@ -56,6 +97,8 @@ macro_rules! with_context_info_fields {
             music_message => MUSIC_MESSAGE / message::music_message,
             instant_image_message => INSTANT_IMAGE_MESSAGE / message::image_message,
             request_location_message => REQUEST_LOCATION_MESSAGE / message::request_location_message,
+            instant_video_message => INSTANT_VIDEO_MESSAGE / message::video_message,
+            payment_details_message => PAYMENT_DETAILS_MESSAGE / message::payment_details_message,
         }
     };
 }
@@ -147,7 +190,9 @@ impl MessageBuilderExt for wa::Message {
 
 /// Extension trait for wa::Message
 pub trait MessageExt {
-    /// Recursively unwraps ephemeral/view-once/document_with_caption/edited wrappers to get the core message.
+    /// Follows the first wrapper with an inner message at each level: device-sent,
+    /// the send classifier's ordered wrappers, then edited. Returns the current
+    /// message when no wrapper has a body or the protobuf recursion limit is reached.
     fn get_base_message(&self) -> &wa::Message;
     /// Consuming version of [`get_base_message`](Self::get_base_message). Moves the innermost message out of
     /// wrapper types (device_sent, ephemeral, view_once, etc.) without cloning.
@@ -194,6 +239,24 @@ pub trait MessageExt {
     /// so the send path can place the copy straight into the allocation it
     /// hands back as `SendResult::message` instead of re-homing a `Box`.
     fn prepare_for_forward(&self) -> wa::Message;
+
+    /// Build an image or video message with a new caption while reusing its CDN reference.
+    ///
+    /// Returns `None` for other message types. This does not upload media.
+    fn media_with_caption(&self, caption: &str) -> Option<wa::Message> {
+        let base = self.get_base_message();
+        let mut message = wa::Message::default();
+        if let Some(image) = base.image_message.as_option() {
+            let mut image = image.clone();
+            image.caption = Some(caption.to_owned());
+            message.image_message = buffa::MessageField::some(image);
+        } else {
+            let mut video = base.video_message.as_option()?.clone();
+            video.caption = Some(caption.to_owned());
+            message.video_message = buffa::MessageField::some(video);
+        }
+        Some(message)
+    }
 
     /// Sets context_info on the first supported message field.
     ///
@@ -269,64 +332,39 @@ pub trait MessageExt {
 impl MessageExt for wa::Message {
     fn get_base_message(&self) -> &wa::Message {
         let mut current = self;
-        if let Some(dsm) = self.device_sent_message.as_option()
-            && let Some(msg) = dsm.message.as_option()
-        {
-            current = msg;
-        }
-        if let Some(wrapper) = current.ephemeral_message.as_option()
-            && let Some(msg) = wrapper.message.as_option()
-        {
-            current = msg;
-        }
-        if let Some(wrapper) = current.view_once_message.as_option()
-            && let Some(msg) = wrapper.message.as_option()
-        {
-            current = msg;
-        }
-        if let Some(wrapper) = current.view_once_message_v2.as_option()
-            && let Some(msg) = wrapper.message.as_option()
-        {
-            current = msg;
-        }
-        if let Some(wrapper) = current.view_once_message_v2_extension.as_option()
-            && let Some(msg) = wrapper.message.as_option()
-        {
-            current = msg;
-        }
-        if let Some(wrapper) = current.document_with_caption_message.as_option()
-            && let Some(msg) = wrapper.message.as_option()
-        {
-            current = msg;
-        }
-        if let Some(wrapper) = current.edited_message.as_option()
-            && let Some(msg) = wrapper.message.as_option()
-        {
-            current = msg;
+        for _ in 0..buffa::RECURSION_LIMIT {
+            macro_rules! peel {
+                ($field:ident) => {
+                    if let Some(inner) = current
+                        .$field
+                        .as_option()
+                        .and_then(|w| w.message.as_option())
+                    {
+                        current = inner;
+                        continue;
+                    }
+                };
+            }
+            for_each_base_wrapper!(peel);
+            break;
         }
         current
     }
 
     fn into_base_message(mut self) -> wa::Message {
-        macro_rules! peel_wrapper {
-            ($field:ident) => {
-                if let Some(mut wrapper) = self.$field.take() {
-                    if let Some(msg) = wrapper.message.take() {
-                        self = msg;
-                    } else {
-                        self.$field = buffa::MessageField::some(wrapper);
+        for _ in 0..buffa::RECURSION_LIMIT {
+            macro_rules! peel {
+                ($field:ident) => {
+                    if let Some(inner) = self.$field.as_option_mut().and_then(|w| w.message.take())
+                    {
+                        self = inner;
+                        continue;
                     }
-                }
-            };
+                };
+            }
+            for_each_base_wrapper!(peel);
+            break;
         }
-
-        peel_wrapper!(device_sent_message);
-        peel_wrapper!(ephemeral_message);
-        peel_wrapper!(view_once_message);
-        peel_wrapper!(view_once_message_v2);
-        peel_wrapper!(view_once_message_v2_extension);
-        peel_wrapper!(document_with_caption_message);
-        peel_wrapper!(edited_message);
         self
     }
 
@@ -410,15 +448,94 @@ impl MessageExt for wa::Message {
     }
 
     fn prepare_for_quote(&self) -> Box<wa::Message> {
-        let mut msg = self.clone();
+        // Fast-path: bare text messages (`conversation`) are by far the most
+        // common quoted messages in chat (and the fixture in warm_dm_reply_quoting).
+        // A bare text message has no wrappers, no ContextInfo fields, and no nested
+        // quote chains. Constructing a direct boxed message avoids cloning ~3.5 KB
+        // of empty protobuf fields onto the stack, running 46 carrier checks +
+        // 7 wrapper checks in `strip_nested_context_info`, and copying 3.5 KB to heap.
+        if let Some(text) = &self.conversation {
+            let mut has_other = false;
+            macro_rules! check_carrier {
+                ($($field:ident => $tag:ident / $($module:ident)::+),+ $(,)?) => {
+                    $(
+                        if self.$field.is_set() {
+                            has_other = true;
+                        }
+                    )+
+                };
+            }
+            with_context_info_fields!(check_carrier!());
+            if !has_other {
+                macro_rules! check_wrapper {
+                    ($wrapper:ident) => {
+                        if self.$wrapper.is_set() {
+                            has_other = true;
+                        }
+                    };
+                }
+                for_each_base_wrapper!(check_wrapper);
+            }
+            if !has_other {
+                let mut quoted = wa::Message::default();
+                quoted.conversation = Some(text.clone());
+                if self.message_context_info.is_set() {
+                    quoted.message_context_info = self.message_context_info.clone();
+                }
+                return Box::new(quoted);
+            }
+        }
+
+        let mut msg = Box::new(self.clone());
         strip_nested_context_info(&mut msg, false);
-        Box::new(msg)
+        msg
     }
 
     fn prepare_for_forward(&self) -> wa::Message {
         // WA Web's `FREQUENTLY_FORWARDED_SENTINEL` (Constants/Deprecated): the
         // score saturates by jumping here at the >= 5 threshold, not at 5.
         const FREQUENTLY_FORWARDED_SENTINEL: u32 = 127;
+
+        // Fast-path: bare text messages (`conversation`) are promoted directly
+        // to extended_text_message without cloning the 3.5KB struct first.
+        if let Some(text) = &self.conversation {
+            let mut has_other = false;
+            macro_rules! check_carrier {
+                ($($field:ident => $tag:ident / $($module:ident)::+),+ $(,)?) => {
+                    $(
+                        if self.$field.is_set() {
+                            has_other = true;
+                        }
+                    )+
+                };
+            }
+            with_context_info_fields!(check_carrier!());
+            if !has_other {
+                macro_rules! check_wrapper {
+                    ($wrapper:ident) => {
+                        if self.$wrapper.is_set() {
+                            has_other = true;
+                        }
+                    };
+                }
+                for_each_base_wrapper!(check_wrapper);
+            }
+            if !has_other {
+                let mut msg = wa::Message::default();
+                msg.extended_text_message = buffa::MessageField::some({
+                    let mut proto = wa::message::ExtendedTextMessage::default();
+                    proto.text = Some(text.clone());
+                    proto.context_info = buffa::MessageField::some({
+                        let mut proto = wa::ContextInfo::default();
+                        proto.is_forwarded = Some(true);
+                        proto.forwarding_score = Some(0);
+                        proto
+                    });
+                    proto
+                });
+                return msg;
+            }
+        }
 
         let mut msg = self.clone();
         // Reuse the quote/mention stripping; forwarding always breaks the chain,
@@ -616,11 +733,14 @@ pub(crate) fn strip_nested_context_info(msg: &mut wa::Message, always_clear_quot
         ctx.group_mentions.clear();
 
         // WhatsApp Web preserves quote chains for bot participants when quoting;
-        // forwarding has no such exception.
+        // forwarding has no such exception. Fast-path check prefix/suffix before Jid::from_str.
         let is_bot = !always_clear_quote
             && ctx
                 .participant
                 .as_ref()
+                .filter(|p| {
+                    p.ends_with("@bot") || p.starts_with("1313555") || p.starts_with("131655500")
+                })
                 .and_then(|p| Jid::from_str(p).ok())
                 .is_some_and(|jid| jid.is_bot());
 
@@ -637,32 +757,41 @@ pub(crate) fn strip_nested_context_info(msg: &mut wa::Message, always_clear_quot
         clear_nested_context(ctx, always_clear_quote);
     });
 
-    // Recurse into wrapper messages.
-    macro_rules! recurse_into_wrapper {
-        ($($wrapper:ident),+ $(,)?) => {
-            $(
-                if let Some(wrapper) = msg.$wrapper.as_option_mut()
-                    && let Some(inner) = wrapper.message.as_option_mut()
-                {
-                    strip_nested_context_info(inner, always_clear_quote);
-                }
-            )+
-        };
-    }
-    recurse_into_wrapper!(
-        ephemeral_message,
-        view_once_message,
-        view_once_message_v2,
-        view_once_message_v2_extension,
-        document_with_caption_message,
-        edited_message,
-    );
-
-    // device_sent_message also contains a nested message.
-    if let Some(wrapper) = msg.device_sent_message.as_option_mut()
-        && let Some(inner) = wrapper.message.as_option_mut()
+    // Recurse into wrapper messages only if any wrapper is set.
+    if msg.ephemeral_message.is_set()
+        || msg.view_once_message.is_set()
+        || msg.view_once_message_v2.is_set()
+        || msg.view_once_message_v2_extension.is_set()
+        || msg.document_with_caption_message.is_set()
+        || msg.edited_message.is_set()
+        || msg.device_sent_message.is_set()
     {
-        strip_nested_context_info(inner, always_clear_quote);
+        macro_rules! recurse_into_wrapper {
+            ($($wrapper:ident),+ $(,)?) => {
+                $(
+                    if let Some(wrapper) = msg.$wrapper.as_option_mut()
+                        && let Some(inner) = wrapper.message.as_option_mut()
+                    {
+                        strip_nested_context_info(inner, always_clear_quote);
+                    }
+                )+
+            };
+        }
+        recurse_into_wrapper!(
+            ephemeral_message,
+            view_once_message,
+            view_once_message_v2,
+            view_once_message_v2_extension,
+            document_with_caption_message,
+            edited_message,
+        );
+
+        // device_sent_message also contains a nested message.
+        if let Some(wrapper) = msg.device_sent_message.as_option_mut()
+            && let Some(inner) = wrapper.message.as_option_mut()
+        {
+            strip_nested_context_info(inner, always_clear_quote);
+        }
     }
 }
 
@@ -920,6 +1049,39 @@ mod tests {
     }
 
     /// Test: prepare_for_quote strips nested mentions and preserves content.
+    #[test]
+    fn media_caption_helper_keeps_the_cdn_reference() {
+        let mut message = wa::Message::default();
+        let mut image = wa::message::ImageMessage::default();
+        image.direct_path = Some("/synthetic/image".into());
+        image.media_key = Some(vec![7; 32]);
+        image.caption = Some("original".into());
+        message.image_message = buffa::MessageField::some(image.clone());
+        let updated = message.media_with_caption("replacement").unwrap();
+        image.caption = Some("replacement".into());
+        assert_eq!(updated.image_message.as_option(), Some(&image));
+        assert_eq!(message.image_message.caption.as_deref(), Some("original"));
+
+        let mut video = wa::message::VideoMessage::default();
+        video.direct_path = Some("/synthetic/video".into());
+        message.image_message = Default::default();
+        message.video_message = buffa::MessageField::some(video.clone());
+        video.caption = Some("updated".into());
+        assert_eq!(
+            message
+                .media_with_caption("updated")
+                .unwrap()
+                .video_message
+                .as_option(),
+            Some(&video)
+        );
+        assert!(
+            wa::Message::text("plain")
+                .media_with_caption("ignored")
+                .is_none()
+        );
+    }
+
     #[test]
     fn test_prepare_for_quote_strips_mentions_preserves_content() {
         use wa::message::extended_text_message::{FontType, PreviewType};
@@ -1651,6 +1813,26 @@ mod tests {
         assert!(
             ctx.quoted_message.is_set(),
             "Bot (@bot server) quote chain should be preserved"
+        );
+    }
+
+    #[test]
+    fn test_prepare_for_quote_preserves_message_context_info_on_text() {
+        let mut msg = wa::Message::default();
+        msg.conversation = Some("hello".to_string());
+        msg.message_context_info = buffa::MessageField::some({
+            let mut ctx = wa::MessageContextInfo::default();
+            ctx.message_secret = Some(vec![1, 2, 3]);
+            ctx
+        });
+        let prepared = msg.prepare_for_quote();
+        assert_eq!(prepared.conversation.as_deref(), Some("hello"));
+        assert_eq!(
+            prepared
+                .message_context_info
+                .as_option()
+                .and_then(|c| c.message_secret.as_deref()),
+            Some(&[1, 2, 3][..])
         );
     }
 

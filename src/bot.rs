@@ -106,14 +106,28 @@ pub enum BotBuilderError {
     Client(#[from] ClientBuilderError),
 }
 
-/// `message` is `Arc` so cloning the context across spawned tasks only bumps a
-/// refcount, matching the pattern used by serenity's `Context` and matrix-sdk's
-/// `Room`/`Client`.
+/// A decrypted message and the client available to a bot message handler.
+///
+/// Use [`Self::reply`] for plain text, [`Self::reply_quoting`] to quote the
+/// incoming message, or [`Self::send_message`] to send a prepared protobuf.
+///
+/// ```
+/// use whatsapp_rust::{SendError, bot::MessageContext};
+///
+/// async fn respond(ctx: MessageContext) -> Result<(), SendError> {
+///     ctx.reply_quoting("I received your message").await?;
+///     Ok(())
+/// }
+/// ```
+///
 #[derive(Clone, bon::Builder)]
 #[non_exhaustive]
 pub struct MessageContext {
+    /// Shared incoming payload. Clone the Arc to retain it beyond the handler.
     pub message: Arc<wa::Message>,
+    /// Incoming message ID, routing information, and sender metadata.
     pub info: MessageInfo,
+    /// The client that received the message, for operations beyond replies.
     pub client: Arc<Client>,
     /// Disappearing-message timer of the chat this message arrived in, in
     /// seconds, when the stanza carried one. Mirrors
@@ -326,6 +340,76 @@ pub enum BotRunOutcome {
 pub struct BotShutdownReport {
     pub shutdown: crate::ShutdownReport,
     pub run: BotRunOutcome,
+}
+
+impl BotShutdownReport {
+    /// Whether local cleanup was clean and the supervisor observed terminal shutdown.
+    pub fn is_clean(&self) -> bool {
+        self.shutdown.is_clean()
+            && matches!(
+                self.run,
+                BotRunOutcome::Completed(crate::RunCompletionReason::ShutdownRequested)
+            )
+    }
+
+    /// Return an error containing the original report if shutdown was incomplete.
+    pub fn into_result(self) -> Result<(), BotShutdownError> {
+        if self.is_clean() {
+            Ok(())
+        } else {
+            Err(BotShutdownError(Box::new(self)))
+        }
+    }
+}
+
+/// An incomplete bot shutdown with its original observations.
+#[derive(Debug, thiserror::Error)]
+#[error("bot shutdown was incomplete: {0:?}")]
+pub struct BotShutdownError(pub Box<BotShutdownReport>);
+
+#[cfg(test)]
+mod shutdown_report_tests {
+    use super::*;
+    use crate::DrainOutcome;
+
+    fn clean_report() -> BotShutdownReport {
+        BotShutdownReport {
+            shutdown: crate::ShutdownReport {
+                inbound: DrainOutcome::Completed,
+                outbound: DrainOutcome::Completed,
+                device: Ok(()),
+                signal_settle: DrainOutcome::Completed,
+                message_secrets: Default::default(),
+            },
+            run: BotRunOutcome::Completed(crate::RunCompletionReason::ShutdownRequested),
+        }
+    }
+
+    #[test]
+    fn shutdown_report_distinguishes_cleanup_from_supervisor_completion() {
+        assert!(clean_report().into_result().is_ok());
+        let mut report = clean_report();
+        report.run = BotRunOutcome::AbortRequested;
+        assert!(report.shutdown.is_clean());
+        assert!(matches!(
+            report.into_result().unwrap_err().0.run,
+            BotRunOutcome::AbortRequested
+        ));
+    }
+
+    #[test]
+    fn shutdown_report_preserves_cleanup_failure() {
+        let mut report = clean_report();
+        report.shutdown.outbound = DrainOutcome::TimedOut;
+        assert_eq!(
+            report.into_result().unwrap_err().0.shutdown.outbound,
+            DrainOutcome::TimedOut
+        );
+
+        let mut report = clean_report();
+        report.shutdown.message_secrets.failed_batches = 1;
+        assert!(!report.is_clean());
+    }
 }
 
 // Builder callbacks belong to the driver, not the Client's event bus lifetime.
@@ -1706,7 +1790,6 @@ mod tests {
     use crate::TokioRuntime;
     use crate::http::{HttpClient, HttpRequest, HttpResponse};
     use crate::store::SqliteStore;
-    use anyhow::Result;
     use whatsapp_rust_tokio_transport::TokioWebSocketTransportFactory;
 
     // Mock HTTP client for testing
@@ -1715,7 +1798,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl HttpClient for MockHttpClient {
-        async fn execute(&self, _request: HttpRequest) -> Result<HttpResponse> {
+        async fn execute(
+            &self,
+            _request: HttpRequest,
+        ) -> Result<HttpResponse, crate::http::HttpError> {
             // Return a mock response for version fetching
             Ok(HttpResponse::new(200, br#"self.__swData=JSON.parse(/*BTDS*/"{\"dynamic_data\":{\"SiteData\":{\"server_revision\":1026131876,\"client_revision\":1026131876}}}");"#.to_vec()))
         }
@@ -1772,7 +1858,7 @@ mod tests {
         fn install(
             &self,
             _context: crate::plugins::PluginContext,
-        ) -> wacore::runtime::BoxFuture<'_, Result<Arc<Self::Api>>> {
+        ) -> wacore::runtime::BoxFuture<'_, crate::plugins::PluginResult<Arc<Self::Api>>> {
             Box::pin(async { Ok(Arc::new("installed")) })
         }
     }
@@ -2421,7 +2507,7 @@ mod tests {
                 _: &str,
                 _: Option<wa::message::HistorySyncType>,
                 _: &[u8],
-            ) -> Result<()> {
+            ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 Ok(())
             }
         }

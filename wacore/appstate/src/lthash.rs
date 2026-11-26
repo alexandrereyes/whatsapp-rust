@@ -1,6 +1,6 @@
 use hkdf::Hkdf;
-use hmac::digest::{FixedOutput, KeyInit};
-use hmac::{Hmac, Mac};
+use hmac::digest::{FixedOutputReset, KeyInit};
+use hmac::{Hmac, HmacReset, Mac};
 use sha2::Sha256;
 use std::sync::LazyLock;
 
@@ -44,14 +44,30 @@ impl LTHash {
         self.multiple_op(base, add, false);
     }
 
-    fn multiple_op<T: AsRef<[u8]>>(&self, base: &mut [u8], input: &[T], subtract: bool) {
+    pub(crate) fn add_from_iter<T: AsRef<[u8]>>(
+        &self,
+        base: &mut [u8],
+        input: impl IntoIterator<Item = T>,
+    ) -> usize {
+        self.multiple_op(base, input, false)
+    }
+
+    fn multiple_op<T: AsRef<[u8]>>(
+        &self,
+        base: &mut [u8],
+        input: impl IntoIterator<Item = T>,
+        subtract: bool,
+    ) -> usize {
         // Reuse one stack buffer instead of a per-operand HKDF heap alloc.
         let mut derived = [0u8; u8::MAX as usize + 1];
         let derived = &mut derived[..self.hkdf_size as usize];
+        let mut applied = 0;
         for item in input {
             hkdf_sha256_into(item.as_ref(), self.hkdf_info, derived);
             perform_pointwise_with_overflow(base, derived, subtract);
+            applied += 1;
         }
+        applied
     }
 }
 
@@ -75,11 +91,13 @@ fn perform_pointwise_with_overflow(base: &mut [u8], input: &[u8], subtract: bool
     let (input_words, input_tail) = input.split_at(words * WORD);
 
     for (base_word, input_word) in base_words
-        .chunks_exact_mut(WORD)
-        .zip(input_words.chunks_exact(WORD))
+        .as_chunks_mut::<WORD>()
+        .0
+        .iter_mut()
+        .zip(input_words.as_chunks::<WORD>().0.iter())
     {
-        let x = u64::from_le_bytes(base_word.try_into().expect("word-sized chunk"));
-        let y = u64::from_le_bytes(input_word.try_into().expect("word-sized chunk"));
+        let x = u64::from_le_bytes(*base_word);
+        let y = u64::from_le_bytes(*input_word);
 
         // Add/subtract the low 15 bits of every lane in one word operation,
         // where no carry can escape into the next lane, then restore each
@@ -94,8 +112,10 @@ fn perform_pointwise_with_overflow(base: &mut [u8], input: &[u8], subtract: bool
     }
 
     for (base_pair, input_pair) in base_tail
-        .chunks_exact_mut(2)
-        .zip(input_tail.chunks_exact(2))
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(input_tail.as_chunks::<2>().0.iter())
     {
         let x = u16::from_le_bytes([base_pair[0], base_pair[1]]);
         let y = u16::from_le_bytes([input_pair[0], input_pair[1]]);
@@ -133,10 +153,9 @@ fn hkdf_sha256_into(key: &[u8], info: &[u8], out: &mut [u8]) {
         return;
     }
 
-    let expand = Hmac::<Sha256>::new_from_slice(&prk).expect("PRK is a valid HMAC key");
+    let mut round = HmacReset::<Sha256>::new_from_slice(&prk).expect("PRK is a valid HMAC key");
     for block in 0..out.len() / BLOCK {
         let (written, rest) = out.split_at_mut(block * BLOCK);
-        let mut round = expand.clone();
         // T(0) is empty; every later round feeds back the block just written.
         if let Some(previous) = written.last_chunk::<BLOCK>() {
             round.update(previous);
@@ -144,7 +163,7 @@ fn hkdf_sha256_into(key: &[u8], info: &[u8], out: &mut [u8]) {
         round.update(info);
         round.update(&[block as u8 + 1]);
         let target: &mut [u8; BLOCK] = (&mut rest[..BLOCK]).try_into().expect("whole block");
-        round.finalize_into(target.into());
+        round.finalize_into_reset(target.into());
     }
 }
 

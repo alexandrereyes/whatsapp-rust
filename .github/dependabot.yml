@@ -41,6 +41,12 @@ updates:
           - "*"
         update-types:
           - major
+    # zstd in tools/xtask-support must match wasmtime's internal zstd version line
+    # (0.13.x) to prevent duplicate crate bans in tools/oracle-task. Bump by hand
+    # when wasmtime upgrades to zstd 0.14+.
+    ignore:
+      - dependency-name: zstd
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
   # Not previously configured, and the workflows show it: actions/cache is
   # pinned at both v4 and v5, upload-artifact at v4, v7 and a bare SHA. One
@@ -62,7 +68,7 @@ updates:
     # The MSRV job pins `dtolnay/rust-toolchain` by a ref that names a *Rust
     # version*, not a release of the action. The updater cannot see that: it
     # compares the numbers, finds 1.100.0 larger than 1.95.0, and pins a
-    # toolchain `rustup` then 404s on — which is what happened, and it failed
+    # toolchain that was not released then. That failed
     # every pull request in the repository at toolchain install. The floor is
     # raised by hand, next to `rust-version` in the root Cargo.toml, which is
     # the pairing the job's own comment asks for.
@@ -75,6 +81,5 @@ updates:
     # stale costs less than the MSRV job breaking every week. Bump it by hand
     # if a fix in the action ever matters there.
 
-  # No docker entry: the Dockerfile builds `FROM rust:alpine` and `FROM
-  # scratch`, neither of which carries a version for the updater to bump. Add
-  # one here the day a base image gets pinned to a digest or a tagged release.
+  # The bootstrap image floats at rust:alpine. The actual compiler is pinned
+  # in rust-toolchain.toml and installed by rustup before cargo-chef runs.

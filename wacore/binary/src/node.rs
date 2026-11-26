@@ -737,6 +737,12 @@ impl serde::Serialize for NodeRef<'_> {
 }
 
 impl<'a> NodeRef<'a> {
+    /// Returns the node's tag.
+    #[inline]
+    pub fn tag(&self) -> &str {
+        self.tag.as_ref()
+    }
+
     pub fn new(tag: NodeStr<'a>, attrs: AttrsRef<'a>, content: Option<NodeContentRef<'a>>) -> Self {
         Self {
             tag,
@@ -926,6 +932,9 @@ impl OwnedNodeRef {
     /// Return a zero-copy `Bytes` sub-view for a slice that borrows from this
     /// node's backing buffer. Panics if `slice` does not point within the buffer.
     pub fn slice_bytes(&self, slice: &[u8]) -> Bytes {
+        if slice.is_empty() {
+            return Bytes::new();
+        }
         let cart = &self.inner.backing_cart().0;
         let base = cart.as_ptr() as usize;
         let end = base + cart.len();
@@ -1011,6 +1020,14 @@ impl OwnedNodeRef {
 #[cfg(test)]
 mod attrs_capacity_tests {
     use super::*;
+
+    #[test]
+    fn node_ref_tag_accessor_handles_borrowed_and_owned_tags() {
+        let borrowed = NodeRef::new(NodeStr::Borrowed("body"), AttrsRef::Empty, None);
+        let owned = NodeRef::new(NodeStr::Owned("body".into()), AttrsRef::Empty, None);
+        assert_eq!(borrowed.tag(), "body");
+        assert_eq!(owned.tag(), "body");
+    }
 
     fn node_with(n: usize) -> Node {
         const KEYS: [&str; 8] = ["to", "id", "type", "t", "edit", "phash", "count", "offline"];
@@ -1371,5 +1388,16 @@ mod serde_tests {
         let from_ref = serde_json::to_value(&owned_ref).unwrap();
         let from_owned = serde_json::to_value(owned_ref.to_owned_node()).unwrap();
         assert_eq!(from_ref, from_owned);
+    }
+
+    #[test]
+    fn slice_bytes_empty_slice_returns_empty_bytes() {
+        let node = Node::new(Cow::Borrowed("iq"), Attrs::new(), None);
+        let packed = crate::marshal::marshal(&node).unwrap();
+        let node_bytes = crate::util::unpack(&packed).unwrap().into_owned();
+        let owned_ref = OwnedNodeRef::new(Bytes::from(node_bytes)).unwrap();
+
+        let empty = owned_ref.slice_bytes(&[]);
+        assert!(empty.is_empty());
     }
 }

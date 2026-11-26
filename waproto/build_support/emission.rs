@@ -60,7 +60,7 @@ fn protect(attrs: &mut Vec<syn::Attribute>) {
 pub fn finish(
     out: &Path,
     package: &str,
-    _fds: &buffa_descriptor::generated::descriptor::FileDescriptorSet,
+    mut transform: impl FnMut(&str, &mut syn::File) -> io::Result<()>,
 ) -> io::Result<BTreeSet<String>> {
     let mut api = BTreeSet::new();
     for (suffix, serde) in [
@@ -73,6 +73,7 @@ pub fn finish(
         let path = out.join(format!("{package}{suffix}.rs"));
         let mut file =
             syn::parse_file(&std::fs::read_to_string(&path)?).map_err(io::Error::other)?;
+        transform(suffix, &mut file)?;
         wallpaper::qualify(&mut file)?;
         Extensible { serde }.visit_file_mut(&mut file);
         let implementation = match suffix {
@@ -384,9 +385,11 @@ fn serialization_attribute(text: &str) -> bool {
 }
 
 pub fn check_api(expected: &str, actual: &BTreeSet<String>) -> io::Result<()> {
+    let actual_entries: BTreeSet<_> = actual.iter().map(|line| line.trim_end()).collect();
     let missing: Vec<_> = expected
         .lines()
-        .filter(|l| !l.is_empty() && !l.starts_with('#') && !actual.contains(*l))
+        .map(str::trim_end)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !actual_entries.contains(l))
         .collect();
     // Attribute entries are separate so existing snapshots stay readable.
     // A new attribute on a retained field can change serialization, even
@@ -408,7 +411,7 @@ pub fn check_api(expected: &str, actual: &BTreeSet<String>) -> io::Result<()> {
                 .map(|(owner, _)| owner)
         })
         .collect();
-    let expected_entries: BTreeSet<_> = expected.lines().collect();
+    let expected_entries: BTreeSet<_> = expected.lines().map(str::trim_end).collect();
     let added_attributes: Vec<_> = actual
         .iter()
         .filter(|line| {

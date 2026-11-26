@@ -7,6 +7,21 @@ use wacore::telemetry::LiveAdmissionRefusal;
 use wacore_binary::diagnostics::{ObservedId, ProtocolText};
 use wacore_binary::jid::ObservedJid;
 
+#[derive(Debug, thiserror::Error)]
+enum CompanionCertificateError {
+    #[error("companion message omits ADV certificate")]
+    Missing,
+    #[error("companion message ADV validation failed")]
+    Invalid,
+}
+
+#[derive(Debug)]
+enum CompanionAccountRecheckError {
+    StaleGeneration,
+    Unavailable,
+    Rejected(usize),
+}
+
 /// Parsed session envelope with explicit retry/ownership semantics.
 ///
 /// Pre-key payloads are the large history-sync path and can safely donate
@@ -184,6 +199,56 @@ fn defer_plaintext(
 struct IncomingAccountFence {
     guard: Option<async_lock::MutexGuardArc<()>>,
     retired: bool,
+    address: Option<wacore::libsignal::protocol::ProtocolAddress>,
+}
+
+#[derive(Default)]
+struct GroupBatchOutcome {
+    expired_only: bool,
+    skdm_only: bool,
+    unanswered_validation_failure: Option<NackReason>,
+    retry_reason: Option<RetryReason>,
+    needs_device_sync: bool,
+}
+
+#[derive(thiserror::Error)]
+enum CompanionValidationError {
+    #[error("{0}")]
+    Store(#[from] wacore::store::error::StoreError),
+    #[error("{0}")]
+    CachedAdv(#[from] crate::prekeys::CachedAdvIdentityError),
+    #[error("{0}")]
+    AdvBootstrap(#[from] crate::prekeys::AdvBootstrapError),
+    #[error("{0}")]
+    Certificate(#[from] CompanionCertificateError),
+    #[error("companion account identity unavailable after locking")]
+    AccountIdentityUnavailableAfterLock,
+}
+
+impl std::fmt::Debug for CompanionValidationError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+#[derive(thiserror::Error)]
+pub(crate) enum PlaintextHandleError {
+    #[error("{0}")]
+    Padding(#[from] wacore::messages::PaddingError),
+    #[error("{0}")]
+    Decode(#[from] wacore::messages::PlaintextDecodeError),
+    #[error("{0}")]
+    InvalidEncIndex(#[from] std::num::TryFromIntError),
+    #[error("{0}")]
+    Signal(#[from] crate::features::SignalError),
+}
+
+impl std::fmt::Debug for PlaintextHandleError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 impl Client {
@@ -202,31 +267,83 @@ impl Client {
         );
     }
 
+    async fn incoming_signal_address(
+        &self,
+        info: &MessageInfo,
+        sender: &Jid,
+    ) -> wacore::libsignal::protocol::ProtocolAddress {
+        let ordinary = sender.to_protocol_address();
+        if !info.uses_status_session(3) {
+            return ordinary;
+        }
+        let state = self
+            .ab_props
+            .get_int(wacore::iq::abprops::web::STATUS_INFRA_1_1_SESSION_SPLIT)
+            .await;
+        if info.uses_status_session(state) {
+            wacore::types::jid::status_session_address(&ordinary).unwrap_or(ordinary)
+        } else {
+            ordinary
+        }
+    }
+
+    #[cfg(test)]
     async fn validate_incoming_companion_identity(
         &self,
         sender: &Jid,
         certificate: Option<&[u8]>,
         identity: &[u8; 32],
-    ) -> anyhow::Result<()> {
-        self.validate_incoming_companion_identity_inner(sender, certificate, identity, false)
-            .await
+    ) -> Result<(), CompanionValidationError> {
+        self.validate_incoming_companion_identity_at_address(
+            sender,
+            &sender.to_protocol_address(),
+            certificate,
+            identity,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    async fn validate_incoming_companion_identity_at_address(
+        &self,
+        sender: &Jid,
+        address: &wacore::libsignal::protocol::ProtocolAddress,
+        certificate: Option<&[u8]>,
+        identity: &[u8; 32],
+    ) -> Result<(), CompanionValidationError> {
+        self.validate_incoming_companion_identity_inner(
+            sender,
+            address,
+            certificate,
+            identity,
+            false,
+        )
+        .await
     }
 
     /// Find the first unverifiable companion prekey before acquiring a processing permit.
     async fn preflight_incoming_companion_identity(
         &self,
         sender: &Jid,
+        address: &wacore::libsignal::protocol::ProtocolAddress,
         certificate: Option<&[u8]>,
         payloads: &[EncPayload],
     ) -> Option<usize> {
-        self.preflight_incoming_companion_identity_inner(sender, certificate, payloads, false)
-            .await
+        self.preflight_incoming_companion_identity_inner(
+            sender,
+            address,
+            certificate,
+            payloads,
+            false,
+        )
+        .await
     }
 
     /// Validate prekey certificates without advancing sessions; account-locked callers use cached trust only.
     async fn preflight_incoming_companion_identity_inner(
         &self,
         sender: &Jid,
+        address: &wacore::libsignal::protocol::ProtocolAddress,
         certificate: Option<&[u8]>,
         payloads: &[EncPayload],
         account_locked: bool,
@@ -243,18 +360,15 @@ impl Client {
             };
             let identity = *message.identity_key().public_key().public_key_bytes();
             drop(message);
-            let validation = if account_locked {
-                self.validate_incoming_companion_identity_inner(
+            let validation = self
+                .validate_incoming_companion_identity_inner(
                     sender,
+                    address,
                     certificate,
                     &identity,
-                    true,
+                    account_locked,
                 )
-                .await
-            } else {
-                self.validate_incoming_companion_identity(sender, certificate, &identity)
-                    .await
-            };
+                .await;
             if validation.is_err() {
                 return Some(payload.enc_index);
             }
@@ -265,32 +379,39 @@ impl Client {
     async fn validate_incoming_companion_identity_inner(
         &self,
         sender: &Jid,
+        address: &wacore::libsignal::protocol::ProtocolAddress,
         certificate: Option<&[u8]>,
         identity: &[u8; 32],
         account_locked: bool,
-    ) -> anyhow::Result<()> {
-        let address = sender.to_protocol_address();
+    ) -> Result<(), CompanionValidationError> {
         let backend = self
             .persistence_manager
             .get_device_snapshot()
             .backend
             .clone();
-        if self
-            .signal_cache
-            .get_identity(&address, &*backend)
-            .await?
-            .is_some_and(|known| known.as_ref() == identity)
-        {
-            return Ok(());
+        match self.signal_cache.get_identity(address, &*backend).await? {
+            Some(known) if known.as_ref() == identity => return Ok(()),
+            None => {
+                let ordinary = sender.to_protocol_address();
+                if address != &ordinary
+                    && self
+                        .signal_cache
+                        .get_identity(&ordinary, &*backend)
+                        .await?
+                        .is_some_and(|known| known.as_ref() == identity)
+                {
+                    return Ok(());
+                }
+            }
+            // A conflicting scoped identity must be authenticated again. A
+            // stale ordinary identity cannot authorize rolling this scope back.
+            Some(_) => {}
         }
-        let certificate = certificate
-            .ok_or_else(|| anyhow::anyhow!("companion message omits ADV certificate"))?;
+        let certificate = certificate.ok_or(CompanionCertificateError::Missing)?;
         let primary = if account_locked {
             self.cached_adv_account_identity(sender)
                 .await?
-                .ok_or_else(|| {
-                    anyhow::anyhow!("companion account identity unavailable after locking")
-                })?
+                .ok_or(CompanionValidationError::AccountIdentityUnavailableAfterLock)?
         } else {
             self.ensure_adv_account_identity(sender).await?
         };
@@ -301,41 +422,80 @@ impl Client {
             sender,
         ) != wacore::adv::AdvValidation::Valid
         {
-            anyhow::bail!("companion message ADV validation failed");
+            return Err(CompanionCertificateError::Invalid.into());
         }
         Ok(())
     }
 
-    /// Recheck prekeys after cold bootstrap and fence every companion decrypt:
-    /// even a regular msg saves identity before committing its session checkout.
+    #[cfg(test)]
     async fn lock_incoming_companion_account(
         &self,
         sender: &Jid,
+        address: &wacore::libsignal::protocol::ProtocolAddress,
         certificate: Option<&[u8]>,
         payloads: &[EncPayload],
-    ) -> anyhow::Result<IncomingAccountFence> {
+    ) -> Result<IncomingAccountFence, CompanionAccountRecheckError> {
+        self.recheck_incoming_companion_account(
+            sender,
+            address,
+            certificate,
+            payloads,
+            self.connection_generation.load(Ordering::Acquire),
+        )
+        .await
+    }
+
+    /// Recheck prekeys after cold bootstrap and fence every companion decrypt:
+    /// even a regular msg saves identity before committing its session checkout.
+    async fn recheck_incoming_companion_account(
+        &self,
+        sender: &Jid,
+        address: &wacore::libsignal::protocol::ProtocolAddress,
+        certificate: Option<&[u8]>,
+        payloads: &[EncPayload],
+        lane_generation: u64,
+    ) -> Result<IncomingAccountFence, CompanionAccountRecheckError> {
         if sender.device == 0 || payloads.is_empty() {
-            return Ok(IncomingAccountFence::default());
+            return Ok(IncomingAccountFence {
+                address: Some(address.clone()),
+                ..Default::default()
+            });
         }
         let guard = self.lock_companion_account(sender).await;
+        if self.connection_generation.load(Ordering::Acquire) != lane_generation {
+            return Err(CompanionAccountRecheckError::StaleGeneration);
+        }
         for payload in payloads
             .iter()
             .filter(|payload| payload.enc_type == EncType::PreKeyMessage)
         {
             if let Ok(message) = PreKeySignalMessage::try_from(payload.ciphertext.clone()) {
                 let identity = *message.identity_key().public_key().public_key_bytes();
-                self.validate_incoming_companion_identity_inner(
-                    sender,
-                    certificate,
-                    &identity,
-                    true,
-                )
-                .await?;
+                let validation = self
+                    .validate_incoming_companion_identity_inner(
+                        sender,
+                        address,
+                        certificate,
+                        &identity,
+                        true,
+                    )
+                    .await;
+                if self.connection_generation.load(Ordering::Acquire) != lane_generation {
+                    return Err(CompanionAccountRecheckError::StaleGeneration);
+                }
+                validation.map_err(|error| {
+                    if matches!(error, CompanionValidationError::Certificate(_)) {
+                        CompanionAccountRecheckError::Rejected(payload.enc_index)
+                    } else {
+                        CompanionAccountRecheckError::Unavailable
+                    }
+                })?;
             }
         }
         Ok(IncomingAccountFence {
             guard,
             retired: false,
+            address: Some(address.clone()),
         })
     }
 
@@ -418,6 +578,7 @@ impl Client {
         node: &OwnedNodeRef,
     ) -> Option<ClassifiedMessage> {
         let nr = node.get();
+        let classification_generation = self.connection_generation.load(Ordering::Acquire);
 
         // The `<enc>` nodes are enumerated before the parse so the media type
         // they declare lands on `MessageInfo` while it is still owned. Every
@@ -447,6 +608,24 @@ impl Client {
         let info = match self.parse_message_info(nr).await {
             Ok(mut info) => {
                 info.media_type = media_type;
+                if info.is_status_stanza || info.source.chat.is_status_broadcast() {
+                    let hide = all_enc_nodes.iter().any(|enc| {
+                        enc.attrs().optional_string("decrypt-fail").as_deref() == Some("hide")
+                    });
+                    let mode = if hide {
+                        crate::types::events::DecryptFailMode::Hide
+                    } else {
+                        crate::types::events::DecryptFailMode::Show
+                    };
+                    let can_nack = wacore::types::message::envelope_is_coherent(
+                        info.r#type.as_ref(),
+                        info.meta_info.as_deref().and_then(|meta| meta.poll_type),
+                        mode,
+                    );
+                    info.meta_info
+                        .get_or_insert_with(Default::default)
+                        .status_can_nack = can_nack;
+                }
                 Arc::new(info)
             }
             Err(error) => {
@@ -454,13 +633,74 @@ impl Client {
                 // rejected attributes or eagerly formatting identifiers.
                 log::warn!(
                     "Failed to parse message info: {}; {}",
-                    wacore::diagnostics::ErrorSummary(error.as_ref()),
+                    wacore::diagnostics::ErrorSummary(&error),
                     crate::logging::StanzaSummary::from(nr)
                 );
                 self.spawn_stanza_nack(nr, NackReason::ParsingError, None);
                 return None;
             }
         };
+
+        if info.is_status_stanza {
+            let is_user = |jid: &Jid| {
+                !jid.user.is_empty()
+                    && (jid.server.is_pn_family() || jid.server.is_lid_family() || jid.is_bot())
+            };
+            let from = nr.attrs().optional_jid("from");
+            let recipient = nr.attrs().optional_jid("recipient");
+            let invalid_address = !is_user(&info.source.sender)
+                || from.as_ref().is_none_or(|from| {
+                    from.user.is_empty()
+                        || (!is_user(from)
+                            && !from.is_group()
+                            && from.server != wacore_binary::Server::Broadcast)
+                })
+                || (nr.get_attr("recipient").is_some()
+                    && (!info.source.is_from_me
+                        || recipient
+                            .as_ref()
+                            .is_none_or(|recipient| !is_user(recipient))));
+            // Web's incomingMsgParser calls contentBytes() for every enc before
+            // processing any slot; a missing binary rejects the whole envelope.
+            let malformed_payload = nr.get_optional_child("plaintext").is_some()
+                || (all_enc_nodes.is_empty() && nr.get_optional_child("unavailable").is_none())
+                || all_enc_nodes.iter().any(|enc| {
+                    !matches!(
+                        enc.attrs().optional_string("type").as_deref(),
+                        Some("msg" | "pkmsg" | "skmsg" | "msmsg")
+                    ) || enc.content_bytes().is_none()
+                });
+            let reason = if malformed_payload || invalid_address {
+                Some(NackReason::ParsingError)
+            } else if info.r#type.as_ref().is_none_or(|kind| {
+                matches!(kind, crate::types::message::StanzaMessageType::Unknown(_))
+            }) {
+                Some(NackReason::UnrecognizedStanzaType)
+            } else if nr
+                .attrs()
+                .optional_string("t")
+                .is_none_or(|t| t.parse::<u64>().is_err())
+            {
+                Some(NackReason::ParsingError)
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                self.spawn_stanza_nack(nr, reason, None);
+                return None;
+            }
+        }
+
+        // Web's parser rejects hosted participants in broadcasts/groups. The
+        // hosted Signal-address exception applies to valid direct contexts;
+        // it is not permission to admit an invalid hosted status participant.
+        if info.source.sender.is_hosted()
+            && (info.source.chat.is_status_broadcast()
+                || (info.is_status_stanza && info.source.is_group))
+        {
+            self.spawn_stanza_nack(nr, NackReason::InvalidHostedCompanionStanza, None);
+            return None;
+        }
 
         // Newsletters use <plaintext> instead of <enc> because they are not E2E encrypted.
         if info.source.chat.is_newsletter() {
@@ -497,6 +737,15 @@ impl Client {
                 ObservedId::new(info.id.as_str()),
                 ProtocolText::new(nr.tag.as_ref())
             );
+            // Classic statuses bypass the dispatcher's generic ACK. Web rejects
+            // a status without locally selected enc/unavailable content before
+            // decryption, so this early return must own its parsing NACK too.
+            if info.source.chat.is_status_broadcast()
+                && !info.is_status_stanza
+                && self.connection_generation.load(Ordering::Acquire) == classification_generation
+            {
+                self.spawn_stanza_nack(nr, NackReason::ParsingError, None);
+            }
             return None;
         }
 
@@ -549,7 +798,6 @@ impl Client {
             .await;
             let client = Arc::clone(self);
             let info2 = Arc::clone(&info);
-            let skip_ack = info.source.chat.is_status_broadcast();
             self.outbound_flush.spawn(&*self.runtime, async move {
                 // Unrecoverable fanouts have no content the phone will resend, so
                 // ack directly. Otherwise PDO is the only recovery (no retry
@@ -560,7 +808,7 @@ impl Client {
                 } else {
                     client.run_pdo_request(&info2).await
                 };
-                if !skip_ack && should_ack {
+                if should_ack {
                     client
                         .send_transport_ack(&info2, ack_recipient.as_ref())
                         .await;
@@ -694,9 +942,8 @@ impl Client {
             );
         }
 
-        // Unknown-only stanzas would loop in the offline queue until
-        // <stream:error>. Custom handlers ack on their own; status is covered
-        // by should_ack. Ack from `nr` so `recipient` survives. Skip when any
+        // Unknown-only stanzas have no built-in decrypt work. Ack from `nr`
+        // so `recipient` survives. Skip when any
         // bucket has usable payloads (including msmsg) so the regular dispatch
         // path runs and the valid enc still decrypts.
         if session_payloads.is_empty()
@@ -709,7 +956,21 @@ impl Client {
                 "[msg:{}] All enc payloads unrecognized; transport-acking to drop from offline queue",
                 ObservedId::new(info.id.as_str())
             );
-            if !info.source.chat.is_status_broadcast() {
+            if self.connection_generation.load(Ordering::Acquire) == classification_generation {
+                self.spawn_node_transport_ack(nr).await;
+            }
+            return None;
+        }
+
+        // Preserve the classic status fallback for empty/custom-only payloads.
+        // Supported encrypted content instead owns its response below.
+        if info.source.chat.is_status_broadcast()
+            && !info.is_status_stanza
+            && session_payloads.is_empty()
+            && group_payloads.is_empty()
+            && bot_payloads.is_empty()
+        {
+            if self.connection_generation.load(Ordering::Acquire) == classification_generation {
                 self.spawn_node_transport_ack(nr).await;
             }
             return None;
@@ -748,17 +1009,66 @@ impl Client {
         group_payloads: &[EncPayload],
         bot_payloads: &[EncPayload],
     ) {
-        for payload in session_payloads
-            .iter()
-            .chain(group_payloads)
-            .chain(bot_payloads)
-        {
+        self.report_abandoned_payloads(
+            info,
+            session_payloads
+                .iter()
+                .chain(group_payloads)
+                .chain(bot_payloads),
+            None,
+        );
+    }
+
+    fn report_abandoned_payloads<'a>(
+        &self,
+        info: &Arc<MessageInfo>,
+        payloads: impl Iterator<Item = &'a EncPayload>,
+        rejected: Option<usize>,
+    ) {
+        for payload in payloads {
+            let reason = if rejected == Some(payload.enc_index) {
+                EncDecryptFailureReason::UntrustedIdentity
+            } else {
+                EncDecryptFailureReason::NotAttempted
+            };
             self.report_enc_decrypt_failure(
                 info,
                 payload.enc_index,
                 payload.enc_type.as_wire_str(),
-                EncDecryptFailureReason::NotAttempted,
+                reason,
             );
+        }
+    }
+
+    async fn report_companion_account_recheck_failure(
+        &self,
+        info: &Arc<MessageInfo>,
+        payloads: [&[EncPayload]; 3],
+        failure: CompanionAccountRecheckError,
+        lane_generation: u64,
+        decrypt_fail_mode: crate::types::events::DecryptFailMode,
+    ) {
+        let rejected = match failure {
+            CompanionAccountRecheckError::Rejected(index)
+                if self.connection_generation.load(Ordering::Acquire) == lane_generation =>
+            {
+                Some(index)
+            }
+            _ => None,
+        };
+        self.report_abandoned_payloads(info, payloads.into_iter().flatten(), rejected);
+        // Report an authentication failure locally. This path leaves the
+        // stanza queued, including when local state could not be read.
+        if rejected.is_some()
+            && self.connection_generation.load(Ordering::Acquire) == lane_generation
+        {
+            self.dispatch_undecryptable_event(
+                Arc::clone(info),
+                false,
+                crate::types::events::UnavailableType::Unknown,
+                decrypt_fail_mode,
+            )
+            .await;
         }
     }
 
@@ -785,6 +1095,95 @@ impl Client {
             ack_recipient,
         } = msg;
 
+        // Web's registered-login path restores props before starting its backend.
+        // Our cache is volatile and background refresh follows the offline
+        // drain, so a cold session-capable status must prime it independently.
+        // skmsg does not use this address. Fetch opt-out leaves an unseeded
+        // session decision pending until the application fetches props itself.
+        if !session_payloads.is_empty()
+            && info.uses_status_session(3)
+            && !sender_encryption_jid.is_hosted()
+            && !self.ab_props.is_seeded()
+        {
+            if self.connection_generation.load(Ordering::Acquire) != lane_generation {
+                self.report_stanza_not_attempted(
+                    &info,
+                    &session_payloads,
+                    &group_payloads,
+                    &bot_payloads,
+                );
+                return;
+            }
+            // Keep this rare network future out of the ordinary receive frame.
+            let fetched = self.ab_props_fetch_enabled()
+                && matches!(
+                    Box::pin(wacore::runtime::timeout(
+                        &*self.runtime,
+                        std::time::Duration::from_secs(10),
+                        self.fetch_initial_props(),
+                    ))
+                    .await,
+                    Ok(Ok(()))
+                );
+            if self.connection_generation.load(Ordering::Acquire) != lane_generation {
+                self.report_stanza_not_attempted(
+                    &info,
+                    &session_payloads,
+                    &group_payloads,
+                    &bot_payloads,
+                );
+                return;
+            }
+            if !fetched || !self.ab_props.is_seeded() {
+                log::warn!(
+                    "Status-session props unavailable; leaving incoming sessions untouched and requesting retry"
+                );
+                self.report_stanza_not_attempted(
+                    &info,
+                    &session_payloads,
+                    &group_payloads,
+                    &bot_payloads,
+                );
+                self.preseed_sender_retry_count(&info, max_sender_retry_count)
+                    .await;
+                self.dispatch_undecryptable_event(
+                    Arc::clone(&info),
+                    false,
+                    crate::types::events::UnavailableType::Unknown,
+                    decrypt_fail_mode,
+                )
+                .await;
+                let client = Arc::clone(&self);
+                let info = Arc::clone(&info);
+                self.outbound_flush.spawn(&*self.runtime, async move {
+                    // No decrypt was attempted: even a stopped retry must not
+                    // clear this stanza with an ACK based on unknown configuration.
+                    client
+                        .run_retry_receipt_outcome(
+                            &info,
+                            RetryReason::UnknownError,
+                            decrypt_fail_mode,
+                        )
+                        .await;
+                });
+                return;
+            }
+        }
+
+        // A first catalog response can also latch LID migration. Resolve again
+        // before freezing the address used by ADV, account admission and decrypt.
+        let sender_encryption_jid = if !session_payloads.is_empty() && info.uses_status_session(3) {
+            self.resolve_encryption_jid(&info.source.sender).await
+        } else {
+            sender_encryption_jid
+        };
+        let signal_address = if session_payloads.is_empty() {
+            sender_encryption_jid.to_protocol_address()
+        } else {
+            self.incoming_signal_address(&info, &sender_encryption_jid)
+                .await
+        };
+
         // Cold ADV may wait for an IQ. Keep that wait outside the drain permit
         // so one unavailable account cannot stop every chat. This preflight
         // never advances a ratchet; the account fence rechecks trust under the
@@ -793,6 +1192,7 @@ impl Client {
             if self.connection_generation.load(Ordering::Acquire) == lane_generation {
                 self.preflight_incoming_companion_identity(
                     &sender_encryption_jid,
+                    &signal_address,
                     device_identity.as_deref(),
                     &session_payloads,
                 )
@@ -833,6 +1233,7 @@ impl Client {
             let _account = self.lock_companion_account(&sender_encryption_jid).await;
             self.preflight_incoming_companion_identity_inner(
                 &sender_encryption_jid,
+                &signal_address,
                 device_identity.as_deref(),
                 &session_payloads,
                 true,
@@ -850,23 +1251,14 @@ impl Client {
             log::warn!(
                 "Companion prekey message with an unverifiable ADV identity; requesting retry"
             );
-            for abandoned in session_payloads
-                .iter()
-                .chain(&group_payloads)
-                .chain(&bot_payloads)
-            {
-                let reason = if abandoned.enc_index == invalid_companion_enc {
-                    EncDecryptFailureReason::UntrustedIdentity
-                } else {
-                    EncDecryptFailureReason::NotAttempted
-                };
-                self.report_enc_decrypt_failure(
-                    &info,
-                    abandoned.enc_index,
-                    abandoned.enc_type.as_wire_str(),
-                    reason,
-                );
-            }
+            self.report_abandoned_payloads(
+                &info,
+                session_payloads
+                    .iter()
+                    .chain(&group_payloads)
+                    .chain(&bot_payloads),
+                Some(invalid_companion_enc),
+            );
             // Otherwise a sender-echoed count is lost after a restart or
             // eviction and the retry cap restarts at 1.
             self.preseed_sender_retry_count(&info, max_sender_retry_count)
@@ -1067,19 +1459,26 @@ impl Client {
 
         let session_outcome = if !is_group_sender && !session_payloads_empty {
             let account_fence = match self
-                .lock_incoming_companion_account(
+                .recheck_incoming_companion_account(
                     &sender_encryption_jid,
+                    &signal_address,
                     device_identity.as_deref(),
                     &session_payloads,
+                    lane_generation,
                 )
                 .await
             {
                 Ok(fence) => fence,
-                Err(_) => {
-                    log::warn!(
-                        "Dropping companion session batch after account validation failed for {}",
-                        sender_encryption_jid.observe()
-                    );
+                Err(failure) => {
+                    log::debug!("Companion account recheck stopped decryption: {failure:?}");
+                    self.report_companion_account_recheck_failure(
+                        &info,
+                        [&session_payloads, &group_payloads, &bot_payloads],
+                        failure,
+                        lane_generation,
+                        decrypt_fail_mode,
+                    )
+                    .await;
                     return;
                 }
             };
@@ -1138,6 +1537,7 @@ impl Client {
         // the SKDM it carried is lost, so skmsg will always fail with NoSenderKey — skip it
         // to avoid unnecessary retry receipts. The retry for the pkmsg will cause the sender
         // to resend the entire message including SKDM.
+        let mut group_outcome = GroupBatchOutcome::default();
         if !group_payloads.is_empty() {
             let should_process_skmsg =
                 should_process_skmsg_after_session(session_payloads_empty, session_outcome);
@@ -1155,8 +1555,8 @@ impl Client {
                     )
                     .await
                 {
-                    Ok(()) => {
-                        // Processed successfully or handled errors (e.g. sent retry receipt)
+                    Ok(outcome) => {
+                        group_outcome = outcome;
                     }
                     Err(e) => {
                         log::warn!(
@@ -1255,13 +1655,11 @@ impl Client {
         } else if session_had_duplicates
             && !session_decrypted_successfully
             && !session_dispatched_undecryptable
-            && !info.source.chat.is_status_broadcast()
         {
             // Duplicate (already-processed) with no group content: ack it so the
             // server drops it from the offline queue (whatsmeow/WA Web treat
-            // old-counter like success). status is acked by the should_ack gate
-            // (a status SKDM pkmsg can reach here), so skip it to avoid a
-            // redundant receipt. With a durability hook, a buffered copy here
+            // old-counter like success). Both status formats own their response here.
+            // With a durability hook, a buffered copy here
             // means the original commit never acked, so replay it instead.
             self.ack_or_replay_to_hook(&info).await;
         } else if should_ack_skdm_only_session_fallback(session_outcome, bot_payloads.is_empty()) {
@@ -1273,12 +1671,100 @@ impl Client {
             self.ack_received_message(&info);
         }
 
+        // Discovery is an independent side effect: a later Signal failure can
+        // select another retry reason without cancelling this refresh.
+        if group_outcome.needs_device_sync {
+            self.handle_unknown_device_sync(&info).await;
+        }
+
         // Bot-secret (msmsg) payloads run inline here so they're serialised
         // with the session/group decrypt batches under the same global
         // permit + per-chat enqueue lock acquired upstream.
+        group_outcome.expired_only &= bot_payloads.is_empty();
+        group_outcome.skdm_only &= bot_payloads.is_empty();
+        group_outcome.unanswered_validation_failure = group_outcome
+            .unanswered_validation_failure
+            .filter(|_| bot_payloads.is_empty());
+        group_outcome.retry_reason = group_outcome
+            .retry_reason
+            .filter(|_| bot_payloads.is_empty());
         for payload in bot_payloads {
             // Keep the bot-only decrypt frame out of every chat lane future.
             Box::pin(self.handle_msmsg_payload_in_scope(&info, payload, stanza_origin)).await;
+        }
+
+        // A failing sibling cannot acknowledge content whose commit still owns
+        // this stanza. Successful/duplicate siblings own their normal response.
+        let retained = (group_outcome.expired_only
+            || group_outcome.unanswered_validation_failure.is_some()
+            || group_outcome.retry_reason.is_some())
+            && self.inbound_journal_enabled()
+            && self
+                .inbound_commit_batch
+                .live_retention
+                .has_owned_for_message(&info);
+        // A group Signal failure invalidates this arrival's shared receipt
+        // scope. A session sibling's dispatch/duplicate cannot own a response
+        // that the failed scope suppresses; retained ownership still gates it.
+        let failed_journal_receipt = (group_outcome.retry_reason.is_some()
+            || group_outcome.unanswered_validation_failure == Some(NackReason::ParsingError))
+            && self.inbound_journal_enabled();
+        if (info.is_status_stanza || info.source.chat.is_status_broadcast())
+            && (group_outcome.unanswered_validation_failure.is_some()
+                || group_outcome.retry_reason.is_some())
+            && (!session_outcome.dispatched || failed_journal_receipt)
+            && !session_outcome.had_failure
+            && (!session_had_duplicates || failed_journal_receipt)
+            && !session_dispatched_undecryptable
+            && !retained
+        {
+            if let Some(reason) = group_outcome.retry_reason {
+                // Web's CryptoLibrary wraps every non-duplicate group decrypt
+                // failure in SignalDecryptionError, including malformed binary
+                // ciphertext. Its decryption handler retries these; they are
+                // not decrypted-protobuf validation failures or terminal NACKs.
+                self.handle_decrypt_failure(
+                    &info,
+                    reason,
+                    decrypt_fail_mode,
+                    ack_recipient.as_ref(),
+                )
+                .await;
+            } else if let Some(reason) = group_outcome.unanswered_validation_failure {
+                if reason == NackReason::InvalidProtobuf {
+                    self.handle_plaintext_failure(&info, decrypt_fail_mode)
+                        .await;
+                } else {
+                    self.dispatch_undecryptable_event(
+                        Arc::clone(&info),
+                        false,
+                        crate::types::events::UnavailableType::Unknown,
+                        decrypt_fail_mode,
+                    )
+                    .await;
+                    self.spawn_nack(&info, reason, None);
+                }
+            }
+        } else if group_outcome.expired_only
+            && should_ack_skdm_only_session_fallback(session_outcome, true)
+        {
+            self.ack_received_message(&info);
+        } else if group_outcome.expired_only
+            && !session_decrypted_successfully
+            && !session_had_duplicates
+            && !retained
+        {
+            self.spawn_message_ack(&info);
+        } else if group_outcome.skdm_only
+            && !session_outcome.dispatched
+            && !session_outcome.had_failure
+            && !session_outcome.plaintext_failed
+            && !session_dispatched_undecryptable
+        {
+            // Protocol-only skmsg has no consumer delivery. Request its
+            // response through the shared receipt scope so the journal's
+            // producer sends it once, as for clean SKDM-only session payloads.
+            self.ack_received_message(&info);
         }
 
         if let Some(producer) = &receipt_producer
@@ -1343,7 +1829,12 @@ impl Client {
         sender: &Jid,
     ) -> SessionBatchOutcome {
         let fence = self
-            .lock_incoming_companion_account(sender, None, &payloads)
+            .lock_incoming_companion_account(
+                sender,
+                &self.incoming_signal_address(info, sender).await,
+                None,
+                &payloads,
+            )
             .await
             .unwrap();
         let mut permit_slot = Some(self.acquire_message_processing_permit().await);
@@ -1493,7 +1984,15 @@ impl Client {
         // multiple messages from the same sender are processed concurrently.
         // Use the full Signal protocol address string as the lock key so it matches
         // the SignalProtocolStoreAdapter's per-session locks (prevents ratchet counter races).
-        let signal_address = sender_encryption_jid.to_protocol_address();
+        // Keep decrypt in the scope authenticated by preflight, even if an
+        // AB-prop refresh changes the split flag while admission is parked.
+        let signal_address = match &account_fence.address {
+            Some(address) => address.clone(),
+            None => {
+                self.incoming_signal_address(info, sender_encryption_jid)
+                    .await
+            }
+        };
 
         // `session_guard` is held across the decrypt loop (and released before the
         // plaintext drain below); it's also dropped around calls into
@@ -1665,6 +2164,9 @@ impl Client {
                     // Decrypt succeeded (the ratchet advanced); defer the
                     // plaintext handling until the lock is dropped.
                     outcome.decrypted = true;
+                    if deferred.is_empty() && payloads_iter.as_slice().is_empty() {
+                        deferred.reserve_exact(1);
+                    }
                     defer_plaintext(
                         &mut deferred,
                         enc_type,
@@ -2379,6 +2881,25 @@ impl Client {
         (outcome, deferred, Some(timer))
     }
 
+    #[cfg(all(test, feature = "instance-clock"))]
+    pub(super) async fn group_expiry_outcome_for_test(
+        self: Arc<Self>,
+        payloads: &[EncPayload],
+        info: &Arc<MessageInfo>,
+    ) -> bool {
+        self.process_group_enc_batch(
+            payloads,
+            info,
+            &info.source.sender,
+            crate::types::events::DecryptFailMode::Show,
+            None,
+            raw_pending::StanzaOrigin::new(),
+        )
+        .await
+        .unwrap()
+        .expired_only
+    }
+
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.group_decrypt", level = "debug", skip_all, fields(chat = %info.source.chat.observe(), sender = %info.source.sender.observe(), msg_id = %ObservedId::new(info.id.as_str())), err(Debug)))]
     async fn process_group_enc_batch(
         self: Arc<Self>,
@@ -2388,18 +2909,34 @@ impl Client {
         decrypt_fail_mode: crate::types::events::DecryptFailMode,
         ack_recipient: Option<&Jid>,
         stanza_origin: raw_pending::StanzaOrigin,
-    ) -> Result<(), DecryptionError> {
+    ) -> Result<GroupBatchOutcome, DecryptionError> {
         if payloads.is_empty() {
-            return Ok(());
+            return Ok(GroupBatchOutcome::default());
+        }
+        // Web's decryptEnc only admits skmsg for a group or broadcast from.
+        // This is a per-payload validation result, not a Signal error: reject
+        // before consulting any sender key, while preserving useful session
+        // siblings and their durable ownership in the outer response plan.
+        if info.is_status_stanza
+            && !info.source.chat.is_group()
+            && info.source.chat.server != wacore_binary::Server::Broadcast
+        {
+            for payload in payloads {
+                self.report_enc_decrypt_failure(
+                    info,
+                    payload.enc_index,
+                    payload.enc_type.as_wire_str(),
+                    EncDecryptFailureReason::NotAttempted,
+                );
+            }
+            return Ok(GroupBatchOutcome {
+                unanswered_validation_failure: Some(NackReason::ParsingError),
+                ..Default::default()
+            });
         }
         let mut adapter = self.signal_adapter();
 
-        // Always use bare sender for sender key operations. Real WA delivers
-        // skmsg with bare participant but pkmsg (SKDM) with device-qualified
-        // participant — normalizing to bare ensures consistent lookup.
-        // Hoisted out of the payload loop: all three are loop-invariant.
-        let sender_for_sk = info.source.sender.to_non_ad();
-        let sender_address = sender_for_sk.to_protocol_address();
+        let sender_address = info.source.sender.to_protocol_address();
         let sender_key_name = make_sender_key_name(&info.source.chat, &sender_address);
 
         // Two workers for the same (group, sender) can coexist after a chat-lane
@@ -2410,6 +2947,16 @@ impl Client {
             .sender_key_store
             .sender_key_lock(&sender_key_name)
             .await;
+
+        // Derive the terminal outcome from the decisions made for each slot;
+        // time may cross expiry while a decrypt waits for the sender-key lock.
+        let status_context = info.is_status_stanza || info.source.chat.is_status_broadcast();
+        let mut expired_only = status_context;
+        let mut skdm_only = true;
+        let mut plaintext_failed = false;
+        let mut pending_retry = None;
+        let mut needs_device_sync = false;
+        let mut response_claimed = false;
 
         for payload in payloads {
             let padding_version = payload.padding_version;
@@ -2447,6 +2994,7 @@ impl Client {
 
             match decrypt_result {
                 Ok(padded_plaintext) => {
+                    expired_only = false;
                     let padded_plaintext = bytes::Bytes::from(padded_plaintext);
                     self.stage_retained_plaintext(
                         info,
@@ -2472,7 +3020,7 @@ impl Client {
                         self.handle_unknown_device_sync(info).await;
                     }
 
-                    if let Err(e) = self
+                    match self
                         .handle_decrypted_plaintext_in_scope(
                             "skmsg",
                             padded_plaintext,
@@ -2487,16 +3035,27 @@ impl Client {
                         )
                         .await
                     {
-                        log::warn!("Failed processing group plaintext (batch): {e:?}");
-                        self.report_enc_decrypt_failure(
-                            info,
-                            enc_index,
-                            enc_type,
-                            EncDecryptFailureReason::PlaintextUnusable,
-                        );
+                        Ok(outcome) => {
+                            skdm_only &= outcome.skdm_only;
+                            response_claimed |= !outcome.skdm_only;
+                        }
+                        Err(e) => {
+                            skdm_only = false;
+                            plaintext_failed = true;
+                            log::warn!("Failed processing group plaintext (batch): {e:?}");
+                            self.report_enc_decrypt_failure(
+                                info,
+                                enc_index,
+                                enc_type,
+                                EncDecryptFailureReason::PlaintextUnusable,
+                            );
+                        }
                     }
                 }
                 Err(SignalProtocolError::DuplicatedMessage(iteration, counter)) => {
+                    skdm_only = false;
+                    expired_only = false;
+                    response_claimed = true;
                     log::debug!(
                         "Skipping already-processed sender key message from {} in group {} (iteration {}, counter {}). This is normal during reconnection.",
                         info.source.sender.observe(),
@@ -2505,23 +3064,21 @@ impl Client {
                         counter
                     );
                     // Redelivered duplicate: ack it so the server drops it from the
-                    // offline queue. status is already acked by the should_ack gate,
-                    // so skip it to avoid a redundant receipt. With a durability hook,
+                    // offline queue. Raw status stanzas use this same durable
+                    // response path. With a durability hook,
                     // a buffered copy means the original commit never acked: replay it.
-                    if !info.source.chat.is_status_broadcast() {
-                        self.ack_or_replay_to_hook(info).await;
-                    }
+                    self.ack_or_replay_to_hook(info).await;
                 }
                 Err(SignalProtocolError::NoSenderKeyState(msg)) => {
-                    // Reported before the expired-status early return: the enc
-                    // failed either way, and only what happens next differs.
-                    self.report_enc_decrypt_failure(
-                        info,
-                        enc_index,
-                        enc_type,
-                        EncDecryptFailureReason::NoSenderKey,
-                    );
                     if info.is_expired_status_with(|| self.runtime.wall_time_utc()) {
+                        // Expiry deliberately ends recovery for this slot, but
+                        // cannot poison a useful sibling's durable receipt.
+                        self.report_raw_enc_decrypt_failure(
+                            info,
+                            enc_index,
+                            Some(enc_type),
+                            EncDecryptFailureReason::NoSenderKey,
+                        );
                         log::debug!(
                             "[msg:{}] Skipping retry for expired status from {}",
                             ObservedId::new(info.id.as_str()),
@@ -2529,6 +3086,17 @@ impl Client {
                         );
                         continue;
                     }
+
+                    // An intentionally ignored expired error must not erase
+                    // a protocol-only sibling's successful response.
+                    skdm_only = false;
+                    expired_only = false;
+                    self.report_enc_decrypt_failure(
+                        info,
+                        enc_index,
+                        enc_type,
+                        EncDecryptFailureReason::NoSenderKey,
+                    );
 
                     let is_unknown_device = !self.is_from_known_device(&info.source.sender).await;
                     let retry_reason = if is_unknown_device {
@@ -2544,6 +3112,12 @@ impl Client {
                         msg
                     );
 
+                    if status_context {
+                        needs_device_sync |= is_unknown_device;
+                        pending_retry = Some(retry_reason);
+                        continue;
+                    }
+                    response_claimed = true;
                     if is_unknown_device {
                         self.handle_unknown_device_sync(info).await;
                     }
@@ -2561,20 +3135,21 @@ impl Client {
                     // classifier; only what it leaves unnamed is refined by the
                     // same predicate the retry decision uses, so the reported
                     // cause and the recovery the client chose cannot disagree.
-                    self.report_enc_decrypt_failure(
-                        info,
-                        enc_index,
-                        enc_type,
-                        match signal_error_reason(&e) {
-                            EncDecryptFailureReason::SignalError
-                                if group_decrypt_retry_reason(&e).is_some() =>
-                            {
-                                EncDecryptFailureReason::InvalidMessage
-                            }
-                            reason => reason,
-                        },
-                    );
+                    let reason = match signal_error_reason(&e) {
+                        EncDecryptFailureReason::SignalError
+                            if group_decrypt_retry_reason(&e).is_some() =>
+                        {
+                            EncDecryptFailureReason::InvalidMessage
+                        }
+                        reason => reason,
+                    };
                     if info.is_expired_status_with(|| self.runtime.wall_time_utc()) {
+                        self.report_raw_enc_decrypt_failure(
+                            info,
+                            enc_index,
+                            Some(enc_type),
+                            reason,
+                        );
                         log::debug!(
                             "[msg:{}] Ignoring decrypt error for expired status from {}: {:?}",
                             ObservedId::new(info.id.as_str()),
@@ -2583,10 +3158,18 @@ impl Client {
                         );
                         continue;
                     }
+                    skdm_only = false;
+                    expired_only = false;
+                    self.report_enc_decrypt_failure(info, enc_index, enc_type, reason);
 
                     // Recoverable sender-key desync: retry receipt (prompts an SKDM
                     // resend), not a 500 NACK that would drop the message permanently.
                     if let Some(reason) = group_decrypt_retry_reason(&e) {
+                        if status_context {
+                            pending_retry = Some(reason);
+                            continue;
+                        }
+                        response_claimed = true;
                         log::log!(
                             decrypt_fail_log_level(decrypt_fail_mode),
                             "Group batch decrypt failed [msg:{}] for group {} sender {}: {:?}. Sending retry receipt.",
@@ -2608,9 +3191,15 @@ impl Client {
                         sender_address.observe(),
                         e
                     );
-                    // Always surface the failure to consumers; nack only non-status
-                    // (status is acked by the should_ack gate) so the server drops
-                    // it from the offline queue.
+                    // Web retries even unclassified Signal decrypt failures.
+                    // Aggregate the status response first so a useful sibling
+                    // can reach its durable owner before requesting recovery.
+                    // Ordinary messages keep their existing NACK path.
+                    if status_context {
+                        pending_retry = Some(RetryReason::UnknownError);
+                        continue;
+                    }
+                    response_claimed = true;
                     self.dispatch_undecryptable_event(
                         Arc::clone(info),
                         false,
@@ -2618,13 +3207,23 @@ impl Client {
                         decrypt_fail_mode,
                     )
                     .await;
-                    if !info.source.chat.is_status_broadcast() {
-                        self.spawn_nack(info, NackReason::UnhandledError, None);
-                    }
+                    self.spawn_nack(info, NackReason::UnhandledError, None);
                 }
             }
         }
-        Ok(())
+        Ok(GroupBatchOutcome {
+            expired_only,
+            skdm_only,
+            unanswered_validation_failure: (plaintext_failed && !response_claimed)
+                .then_some(NackReason::InvalidProtobuf),
+            // Web chooses one recovery result after processing all encrypted
+            // children and flushing Signal writes. Do not spend retry attempts
+            // or emit a cap ACK while a useful sibling still owns its commit.
+            // Failed journal scopes suppress successful/duplicate receipts too.
+            retry_reason: pending_retry
+                .filter(|_| !response_claimed || self.inbound_journal_enabled()),
+            needs_device_sync,
+        })
     }
 
     /// WA Web: online → `syncDeviceListJob`, offline → `OfflinePendingDeviceCache`.
@@ -2697,7 +3296,7 @@ impl Client {
         enc_index: usize,
         annotations: EncNodeAnnotations<'_>,
         info: &Arc<MessageInfo>,
-    ) -> Result<PlaintextHandleOutcome, anyhow::Error> {
+    ) -> Result<PlaintextHandleOutcome, PlaintextHandleError> {
         self.handle_decrypted_plaintext_in_scope(
             enc_type,
             padded_plaintext.into(),
@@ -2720,7 +3319,7 @@ impl Client {
         padding_version: u8,
         slot: PlaintextSlot<'_>,
         info: &Arc<MessageInfo>,
-    ) -> Result<PlaintextHandleOutcome, anyhow::Error> {
+    ) -> Result<PlaintextHandleOutcome, PlaintextHandleError> {
         let origin = raw_pending::DeliveryOrigin {
             stanza: slot.producer,
             position: slot.index,
@@ -2749,7 +3348,7 @@ impl Client {
         padding_version: u8,
         slot: PlaintextSlot<'_>,
         info: &Arc<MessageInfo>,
-    ) -> Result<PlaintextHandleOutcome, anyhow::Error> {
+    ) -> Result<PlaintextHandleOutcome, PlaintextHandleError> {
         let PlaintextSlot {
             index: enc_index,
             annotations,
@@ -2790,6 +3389,14 @@ impl Client {
             .inbound_journal_enabled()
             .then(|| u32::try_from(enc_index).map(|index| (Some(index), source.clone())))
             .transpose()?;
+        // Recognize canonical SKDM carriers without walking every decoded field.
+        // The owned decoder still validates the complete message below.
+        const SKDM_TAG: u32 = (waproto::tags::message::SENDER_KEY_DISTRIBUTION_MESSAGE << 3) | 2;
+        let skdm_carrier = source
+            .first()
+            .is_some_and(|&byte| u32::from(byte) == SKDM_TAG)
+            && wacore::messages::has_only_sender_key_distribution_top_level_fields(&source)
+                .unwrap_or(false);
         let (original_msg, history_sync_taken) =
             wacore::messages::decode_unpadded_detached_history_sync(source)
                 .inspect_err(|_| self.finish_retained_raw(origin))?;
@@ -2831,7 +3438,7 @@ impl Client {
         // is nested inside device_sent_message.message and must be
         // extracted before protocol checks or dispatch.
         let mut msg = wacore::messages::unwrap_device_sent(original_msg);
-        let skdm_only = wacore::messages::is_sender_key_distribution_only(&mut msg);
+        let skdm_only = skdm_carrier || wacore::messages::is_sender_key_distribution_only(&mut msg);
 
         if info.source.chat.is_group()
             && let Some(protocol) = msg.protocol_message.as_option()
@@ -3013,7 +3620,7 @@ impl Client {
                     // The sender resent a message we already handed to consumers. Ack
                     // it the way the ratchet-level duplicate is acked, so a registered
                     // durability hook still gets its replay instead of a bare ack.
-                    // status is acked by the should_ack gate. A hook whose buffered copy
+                    // A hook whose buffered copy
                     // survived replays instead of being acked, which dispatches the
                     // message again: that is the documented at-least-once shape, not a
                     // suppression, so it is not counted as one.
@@ -3046,11 +3653,7 @@ impl Client {
                         } else if receipt.as_ref().is_some_and(|scope| scope.defer()) {
                             (false, None)
                         } else {
-                            (
-                                !info.source.chat.is_status_broadcast()
-                                    && self.ack_or_replay_to_hook(info).await,
-                                None,
-                            )
+                            (self.ack_or_replay_to_hook(info).await, None)
                         };
                     if !replayed {
                         self.duplicate_dispatch_suppressed
@@ -3171,7 +3774,12 @@ impl Client {
         deferred: &mut Vec<DeferredPlaintext>,
         stanza_origin: raw_pending::StanzaOrigin,
     ) -> MigrationDecryptResult {
-        if !parsed_message.is_available() || !sender_jid.is_lid() {
+        // Ordinary PN/LID migration has no scoped-session contract. Never use
+        // its default-session ratchet to recover a split status session.
+        if signal_address.name().ends_with("_status")
+            || !parsed_message.is_available()
+            || !sender_jid.is_lid()
+        {
             return MigrationDecryptResult::NotDecrypted(None, None);
         }
 
@@ -3296,7 +3904,7 @@ impl Client {
         &self,
         lid: &Jid,
         pn: &str,
-    ) -> anyhow::Result<Option<[u8; 32]>> {
+    ) -> Result<Option<[u8; 32]>, crate::prekeys::CachedAdvIdentityError> {
         if let Some(identity) = self.cached_adv_account_identity(lid).await? {
             return Ok(Some(identity));
         }
@@ -3341,10 +3949,11 @@ impl Client {
             .await;
     }
 
+    #[inline(never)]
     pub(crate) async fn parse_message_info(
         &self,
         node: &NodeRef<'_>,
-    ) -> Result<MessageInfo, anyhow::Error> {
+    ) -> Result<MessageInfo, wacore::messages::MessageInfoError> {
         // Per-message path: borrow pn/lid from the snapshot, no lock, no clones.
         let device_snapshot = self.persistence_manager.get_device_snapshot();
         let default_jid = Jid::default();
@@ -3460,6 +4069,111 @@ mod hosted_adv_tests;
 mod adv_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn companion_recheck_reports_only_current_generation_certificate_rejections() {
+        use crate::test_utils::{TestEventCollector, create_iq_test_client};
+        let (client, transport) = create_iq_test_client().await;
+        let collector = Arc::new(TestEventCollector::default());
+        let _subscription = client.subscribe_handler(collector.clone());
+        let _forwarding = client.acquire_enc_decrypt_failed_forwarding();
+        let generation = client.connection_generation.load(Ordering::Acquire);
+        let payloads = [EncType::PreKeyMessage, EncType::Message].map(|enc_type| EncPayload {
+            ciphertext: Default::default(),
+            enc_type,
+            padding_version: 2,
+            enc_index: usize::from(enc_type != EncType::PreKeyMessage),
+            state: None,
+            session_type: None,
+        });
+        for (id, failure, lane_generation, rejected) in [
+            (
+                "unavailable",
+                CompanionAccountRecheckError::Unavailable,
+                generation,
+                false,
+            ),
+            (
+                "stale",
+                CompanionAccountRecheckError::Rejected(0),
+                generation.wrapping_add(1),
+                false,
+            ),
+            (
+                "rejected",
+                CompanionAccountRecheckError::Rejected(0),
+                generation,
+                true,
+            ),
+        ] {
+            let info = Arc::new(MessageInfo {
+                id: id.into(),
+                ..Default::default()
+            });
+            client
+                .report_companion_account_recheck_failure(
+                    &info,
+                    [&payloads, &[], &[]],
+                    failure,
+                    lane_generation,
+                    crate::types::events::DecryptFailMode::Show,
+                )
+                .await;
+            let events = collector.events();
+            let reasons: Vec<_> = events
+                .iter()
+                .filter_map(|event| match &**event {
+                    Event::EncDecryptFailed(event) if event.info.id == id => Some(event.reason),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                reasons,
+                [
+                    if rejected {
+                        EncDecryptFailureReason::UntrustedIdentity
+                    } else {
+                        EncDecryptFailureReason::NotAttempted
+                    },
+                    EncDecryptFailureReason::NotAttempted,
+                ]
+            );
+            assert_eq!(
+                events.iter().filter(|event| matches!(&***event, Event::UndecryptableMessage(event) if event.info.id == id)).count(),
+                usize::from(rejected),
+            );
+        }
+        assert_eq!(transport.sent_count(), 0);
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn companion_recheck_rejects_a_generation_change_while_waiting_for_the_account_lock() {
+        let client = crate::test_utils::create_test_client().await;
+        let sender = Jid::pn_device("12025550129", 7);
+        let address = sender.to_protocol_address();
+        let account_guard = client.lock_companion_account(&sender).await;
+        let payloads = [EncPayload {
+            ciphertext: Default::default(),
+            enc_type: EncType::Message,
+            padding_version: 2,
+            enc_index: 0,
+            state: None,
+            session_type: None,
+        }];
+        let generation = client.connection_generation.load(Ordering::Acquire);
+        let mut recheck = std::pin::pin!(client.recheck_incoming_companion_account(
+            &sender, &address, None, &payloads, generation,
+        ));
+        assert!(futures::poll!(&mut recheck).is_pending());
+        client.connection_generation.fetch_add(1, Ordering::AcqRel);
+        drop(account_guard);
+        assert!(matches!(
+            recheck.await,
+            Err(CompanionAccountRecheckError::StaleGeneration)
+        ));
+        client.signal_shutdown_sync();
+    }
+
     /// Real parsable Signal envelopes and a valid ADV certificate; crypto
     /// failure is sufficient for the lock-lifetime test and changes no trust.
     fn companion_payload_fixture() -> (Vec<EncPayload>, Vec<u8>, [u8; 32]) {
@@ -3569,7 +4283,12 @@ mod adv_tests {
         );
         let fence = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            client.lock_incoming_companion_account(&warm, Some(&warm_certificate), &warm_payloads),
+            client.lock_incoming_companion_account(
+                &warm,
+                &warm.to_protocol_address(),
+                Some(&warm_certificate),
+                &warm_payloads,
+            ),
         )
         .await
         .expect("cold ADV must not own the warm companion's primary lock")
@@ -3613,7 +4332,12 @@ mod adv_tests {
         let permits = client.acquire_message_quiescence().await;
         assert_eq!(
             client
-                .preflight_incoming_companion_identity(&sender, Some(&certificate), &payloads,)
+                .preflight_incoming_companion_identity(
+                    &sender,
+                    &sender.to_protocol_address(),
+                    Some(&certificate),
+                    &payloads,
+                )
                 .await,
             Some(0)
         );
@@ -3625,6 +4349,7 @@ mod adv_tests {
             client
                 .preflight_incoming_companion_identity_inner(
                     &sender,
+                    &sender.to_protocol_address(),
                     Some(&certificate),
                     &payloads,
                     true,
@@ -3656,7 +4381,12 @@ mod adv_tests {
             tokio::spawn(async move {
                 entered.send(()).unwrap();
                 client
-                    .lock_incoming_companion_account(&sender, Some(&certificate), &payloads)
+                    .lock_incoming_companion_account(
+                        &sender,
+                        &sender.to_protocol_address(),
+                        Some(&certificate),
+                        &payloads,
+                    )
                     .await
                     .map(|_| ())
             })
@@ -3705,7 +4435,12 @@ mod adv_tests {
             .await
             .unwrap();
         let fence = client
-            .lock_incoming_companion_account(&sender, Some(&certificate), &payloads)
+            .lock_incoming_companion_account(
+                &sender,
+                &sender.to_protocol_address(),
+                Some(&certificate),
+                &payloads,
+            )
             .await
             .unwrap();
         let primary = client
@@ -3761,6 +4496,51 @@ mod adv_tests {
     #[tokio::test]
     async fn regular_companion_receive_keeps_account_fence_through_session_commit() {
         check_inbound_account_fence(true).await;
+    }
+
+    #[tokio::test]
+    async fn scoped_adv_identity_requires_reverification_after_reset_or_conflict() {
+        let client = crate::test_utils::create_test_client().await;
+        let sender = Jid::pn_device("15550000002", 7);
+        let ordinary = sender.to_protocol_address();
+        let status = wacore::types::jid::status_session_address(&ordinary).unwrap();
+        let identity = [7; 32];
+        assert!(
+            client
+                .validate_incoming_companion_identity_at_address(&sender, &status, None, &identity)
+                .await
+                .is_err()
+        );
+        client.signal_cache.put_identity(&ordinary, &identity).await;
+        assert!(
+            client
+                .validate_incoming_companion_identity_at_address(&sender, &status, None, &identity)
+                .await
+                .is_ok()
+        );
+        client.signal_cache.put_identity(&status, &[8; 32]).await;
+        assert!(
+            client
+                .validate_incoming_companion_identity_at_address(&sender, &status, None, &identity)
+                .await
+                .is_err(),
+            "a conflicting scoped key must not fall back to a stale ordinary key"
+        );
+        client.signal_cache.put_identity(&status, &identity).await;
+        client.signal_cache.delete_identity(&ordinary).await;
+        assert!(
+            client
+                .validate_incoming_companion_identity_at_address(&sender, &status, None, &identity)
+                .await
+                .is_ok()
+        );
+        client.delete_sessions_for_devices(&sender.user, &[7]).await;
+        assert!(
+            client
+                .validate_incoming_companion_identity_at_address(&sender, &status, None, &identity)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

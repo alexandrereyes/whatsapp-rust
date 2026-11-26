@@ -20,6 +20,139 @@ use wacore_binary::Jid;
 /// unrepresentable without a heap allocation or pointer indirection per row.
 pub type MessageSecretBytes = [u8; crate::reporting_token::MESSAGE_SECRET_SIZE];
 
+/// Encoded prekeys with consecutive IDs held in one buffer.
+pub struct PackedPreKeys {
+    pub(crate) first: u32,
+    bytes: Bytes,
+    ends: Box<[u32]>,
+}
+
+impl PackedPreKeys {
+    // A removed record's end is still the next record's start.
+    const REMOVED: u32 = 1 << 31;
+
+    /// Build a batch from the exclusive byte ends of its nonempty records.
+    /// IDs starting at `first` must fit in `u32`.
+    pub fn new(first: u32, bytes: Bytes, ends: Vec<u32>) -> Result<Self> {
+        if ends.is_empty()
+            || ends[0] == 0
+            || ends.last().map(|&end| end as usize) != Some(bytes.len())
+            || bytes.len() >= Self::REMOVED as usize
+            || ends.windows(2).any(|pair| pair[0] >= pair[1])
+            || u32::try_from(ends.len() - 1)
+                .ok()
+                .and_then(|last| first.checked_add(last))
+                .is_none()
+        {
+            return Err(crate::store::error::StoreError::Validation(
+                "invalid packed prekey batch".into(),
+            ));
+        }
+        Ok(Self {
+            first,
+            bytes,
+            ends: ends.into_boxed_slice(),
+        })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<Bytes> {
+        Some(self.bytes.slice(self.range(index)?))
+    }
+
+    fn range(&self, index: usize) -> Option<std::ops::Range<usize>> {
+        let end = self.ends[index];
+        if end & Self::REMOVED != 0 {
+            return None;
+        }
+        let start = if index == 0 {
+            0
+        } else {
+            self.ends[index - 1] & !Self::REMOVED
+        };
+        Some(start as usize..end as usize)
+    }
+
+    pub(crate) fn remove(&mut self, index: usize) -> bool {
+        let end = &mut self.ends[index];
+        let removed = *end & Self::REMOVED != 0;
+        *end |= Self::REMOVED;
+        !removed
+    }
+
+    pub(crate) fn compact_sparse_payload(&mut self) {
+        let live_bytes = self.records().map(|(_, record)| record.len()).sum();
+        if live_bytes > self.bytes.len() / 2 {
+            return;
+        }
+        let mut payload = Vec::with_capacity(live_bytes);
+        let mut start = 0;
+        for marker in &mut self.ends {
+            let end = (*marker & !Self::REMOVED) as usize;
+            let removed = *marker & Self::REMOVED;
+            if removed == 0 {
+                payload.extend_from_slice(&self.bytes[start..end]);
+            }
+            *marker = payload.len() as u32 | removed;
+            start = end;
+        }
+        self.bytes = Bytes::from(payload);
+    }
+
+    pub(crate) fn last_present(&self) -> Option<usize> {
+        self.ends.iter().rposition(|end| end & Self::REMOVED == 0)
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.bytes.len() + size_of_val(self.ends.as_ref())
+    }
+
+    /// Borrow the IDs and encoded payloads without creating per-row buffers.
+    pub fn records(&self) -> impl Iterator<Item = (u32, &[u8])> {
+        (0..self.len()).filter_map(|index| {
+            self.range(index)
+                .map(|range| (self.first + index as u32, &self.bytes[range]))
+        })
+    }
+
+    /// Convert this batch to individual ID and encoded-record pairs.
+    pub fn into_records(self) -> Vec<(u32, Bytes)> {
+        let mut records = Vec::with_capacity(self.len());
+        records.extend((0..self.len()).filter_map(|index| {
+            self.get(index)
+                .map(|bytes| (self.first + index as u32, bytes))
+        }));
+        records
+    }
+}
+
+#[cfg(test)]
+mod packed_prekey_tests {
+    use super::*;
+
+    #[test]
+    fn packed_prekeys_reject_invalid_offsets_and_overflowing_ids() {
+        let bytes = Bytes::from_static(b"abc");
+        for ends in [vec![], vec![0, 3], vec![1, 1, 3], vec![2, 1, 3], vec![2]] {
+            assert!(PackedPreKeys::new(1, bytes.clone(), ends).is_err());
+        }
+        assert!(PackedPreKeys::new(u32::MAX, bytes, vec![1, 3]).is_err());
+    }
+
+    #[test]
+    fn packed_prekeys_accept_the_last_representable_id() {
+        let batch =
+            PackedPreKeys::new(u32::MAX - 1, Bytes::from_static(b"abc"), vec![1, 3]).unwrap();
+        assert_eq!(
+            batch.records().collect::<Vec<_>>(),
+            vec![(u32::MAX - 1, &b"a"[..]), (u32::MAX, &b"bc"[..])],
+        );
+    }
+}
+
 pub use crate::types::message_secret::{InvalidMessageSecret, MessageSecret};
 
 /// A validated stored secret and the parent's event time in Unix seconds.
@@ -605,6 +738,15 @@ pub trait SignalStore: Send + Sync {
     /// Load an identity key for a remote address (always 32 bytes).
     async fn load_identity(&self, address: &str) -> Result<Option<[u8; 32]>>;
 
+    /// Load only the stored identities for the requested addresses.
+    /// Returns `None` when the backend does not provide a batch read.
+    async fn load_identities_batch(
+        &self,
+        _addresses: &[Arc<str>],
+    ) -> Result<Option<Vec<(Arc<str>, [u8; 32])>>> {
+        Ok(None)
+    }
+
     /// Delete an identity key.
     async fn delete_identity(&self, address: &str) -> Result<()>;
 
@@ -704,6 +846,13 @@ pub trait SignalStore: Send + Sync {
             self.store_prekey(*id, record, uploaded).await?;
         }
         Ok(())
+    }
+
+    /// Store a generated batch. Backends without packed storage use their
+    /// existing batch write, including any atomicity guarantees it provides.
+    async fn store_packed_prekeys(&self, keys: PackedPreKeys, uploaded: bool) -> Result<()> {
+        self.store_prekeys_batch(&keys.into_records(), uploaded)
+            .await
     }
 
     /// Load a pre-key by ID.
@@ -1245,6 +1394,21 @@ pub trait ProtocolStore: Send + Sync {
         Err(unsupported_pending_inbound())
     }
 
+    /// Whether this backend can insert fresh journal rows in one transaction.
+    fn supports_pending_insert_batch(&self) -> bool {
+        false
+    }
+
+    /// Insert rows in order while their keys are absent. Identical revisions
+    /// are idempotent. A conflict leaves that row untouched and commits only the preceding rows.
+    async fn insert_pending_batch_if_missing(
+        &self,
+        _rows: &[(PendingInboundKey<'_>, &PendingInboundPayload)],
+        _max_bytes: usize,
+    ) -> Result<PendingInboundMutation> {
+        Err(unsupported_pending_inbound())
+    }
+
     /// Delete only the exact stored bytes observed by the current owner, in one
     /// atomic operation. Missing expected and stored revisions are a no-op
     /// success; a present expected revision against absence is a conflict.
@@ -1258,6 +1422,19 @@ pub trait ProtocolStore: Send + Sync {
         _lease: PendingInboundLease,
     ) -> Result<PendingInboundMutation> {
         Err(unsupported_pending_inbound())
+    }
+
+    /// Conditionally clean a group of pending rows, retaining the mutation lease.
+    /// An applied result means every revision matched. A conflict leaves that
+    /// row untouched while still deleting the other matching revisions.
+    /// Backends without this operation return `None`.
+    async fn delete_pending_inbound_batch_if(
+        &self,
+        _rows: &[(PendingInboundKey<'_>, PendingInboundRevision)],
+        _max_bytes: usize,
+        _lease: PendingInboundLease,
+    ) -> Result<Option<PendingInboundMutation>> {
+        Ok(None)
     }
 
     /// Batched [`store_pending_inbound`](Self::store_pending_inbound): the
@@ -1345,7 +1522,7 @@ impl std::fmt::Debug for PendingInboundLease {
 /// Immutable replacement bytes and the ownership that accounts for them.
 /// The caller reserves before allocating; the lease must also cover bounded
 /// prior-row scratch. SQLite's internal copies need separate peak accounting.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PendingInboundPayload {
     bytes: Bytes,
     revision: PendingInboundRevision,

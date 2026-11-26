@@ -57,7 +57,6 @@ bench-internals = []
 [dependencies]
 aes = { workspace = true }
 aes-gcm = { workspace = true, optional = true }
-anyhow = { workspace = true }
 async-channel = { workspace = true }
 async-lock = { workspace = true }
 async-trait = { workspace = true }
@@ -68,7 +67,6 @@ bytes = { workspace = true }
 # Media upload/download run AES-256-CBC incrementally over a stream, which the
 # mode's own batch loop does with the chaining block in a register.
 cbc = { workspace = true }
-chrono = { workspace = true, features = ["now", "serde"] }
 compact_str = { workspace = true }
 ctr = { workspace = true }
 dhat = { version = "0.3", optional = true }
@@ -112,6 +110,7 @@ buffa-build = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+anyhow = { workspace = true }
 # Differential oracle only; IDNA/ICU must not enter the media runtime.
 url = { version = "2.5.8", default-features = false }
 # Compact oracle fixtures; pure Rust, test-only, including on wasm targets.
@@ -132,6 +131,10 @@ wacore = { path = ".", default-features = false, features = ["bench-internals"] 
 
 [[bench]]
 name = "reporting_token_benchmark"
+harness = false
+
+[[bench]]
+name = "time_benchmark"
 harness = false
 
 [[bench]]

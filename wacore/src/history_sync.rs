@@ -518,7 +518,7 @@ where
                         / parsed) as usize;
                     let reserve_cap = record_sink
                         .retained_item_size()
-                        .map(|item_size| RECORD_RESERVE_BYTE_CAP / item_size.get())
+                        .map(|item_size| RECORD_RESERVE_BYTE_CAP / item_size)
                         .unwrap_or(0);
                     let estimated = projected
                         .saturating_add(projected / RESERVE_HEADROOM_DIVISOR)
@@ -944,30 +944,22 @@ fn dedupe_lid_mappings(mappings: &mut Vec<HistoryLidMapping>) {
     let mut drop = vec![false; mappings.len()];
 
     for i in 0..mappings.len() {
-        let mut conflicts: Vec<usize> = Vec::new();
-        if let Some(&kept) = by_lid.get(&mappings[i].lid) {
-            conflicts.push(kept);
-        }
-        if let Some(&kept) = by_phone.get(&mappings[i].phone_number)
-            && !conflicts.contains(&kept)
-        {
-            conflicts.push(kept);
-        }
+        let lid_match = by_lid.get(&mappings[i].lid).copied();
+        let phone_match = by_phone
+            .get(&mappings[i].phone_number)
+            .copied()
+            .filter(|&kept| Some(kept) != lid_match);
+        let conflicts = [lid_match, phone_match];
 
-        // A bulk pair displaces conflicting conversation pairs and nothing
-        // else, so a bulk entry is never removed by a conversation one and the
-        // first occurrence wins within a source.
-        let incoming_wins = !conflicts.is_empty()
-            && mappings[i].source == HistoryLidMappingSource::Bulk
-            && conflicts
-                .iter()
-                .all(|&k| mappings[k].source == HistoryLidMappingSource::Conversation);
-
-        if !conflicts.is_empty() && !incoming_wins {
+        // Resolve both indexes before removing either incumbent.
+        if conflicts.into_iter().flatten().any(|kept| {
+            mappings[i].source != HistoryLidMappingSource::Bulk
+                || mappings[kept].source != HistoryLidMappingSource::Conversation
+        }) {
             drop[i] = true;
             continue;
         }
-        for &kept in &conflicts {
+        for kept in conflicts.into_iter().flatten() {
             drop[kept] = true;
             by_lid.remove(&mappings[kept].lid);
             by_phone.remove(&mappings[kept].phone_number);
@@ -1708,6 +1700,7 @@ fn scan_message_level(msg: &[u8]) -> Result<MsgLevel<'_>, WalkStop> {
     for item in FieldIter::new(msg) {
         let f = item?;
         match f.field {
+            tags::message::CONVERSATION => continue,
             tags::message::MESSAGE_CONTEXT_INFO => {
                 let mci = f.value.ok_or(WalkStop::Malformed)?;
                 let (secret, bot) = scan_context_info(mci)?;
@@ -1715,6 +1708,7 @@ fn scan_message_level(msg: &[u8]) -> Result<MsgLevel<'_>, WalkStop> {
                     level.context_secret = Some(s);
                 }
                 level.has_bot_metadata |= bot;
+                continue;
             }
             tags::message::POLL_CREATION_MESSAGE
             | tags::message::POLL_CREATION_MESSAGE_V2
@@ -2921,6 +2915,37 @@ mod tests {
 
     /// Independent pairs must survive the conflict pass untouched.
     #[test]
+    fn bulk_mapping_resolves_two_conflicts_as_a_unit() {
+        let lid_match = HistoryLidMapping {
+            phone_number: "15550000001".into(),
+            lid: "100000000000001".into(),
+            source: HistoryLidMappingSource::Conversation,
+        };
+        let phone_match = HistoryLidMapping {
+            phone_number: "15550000002".into(),
+            lid: "100000000000002".into(),
+            source: HistoryLidMappingSource::Conversation,
+        };
+        let replacement = HistoryLidMapping {
+            phone_number: phone_match.phone_number.clone(),
+            lid: lid_match.lid.clone(),
+            source: HistoryLidMappingSource::Bulk,
+        };
+
+        let mut mappings = vec![lid_match.clone(), phone_match.clone(), replacement.clone()];
+        dedupe_lid_mappings(&mut mappings);
+        assert_eq!(mappings.as_slice(), std::slice::from_ref(&replacement));
+
+        let bulk_lid_match = HistoryLidMapping {
+            source: HistoryLidMappingSource::Bulk,
+            ..lid_match
+        };
+        let mut mappings = vec![bulk_lid_match.clone(), phone_match.clone(), replacement];
+        dedupe_lid_mappings(&mut mappings);
+        assert_eq!(mappings, [bulk_lid_match, phone_match]);
+    }
+
+    #[test]
     fn non_conflicting_mappings_are_all_kept() {
         let hs = {
             let mut proto = wa::HistorySync::default();
@@ -3065,13 +3090,19 @@ mod tests {
             };
         }
         crate::proto_helpers::with_context_info_fields!(check!());
-        assert_eq!(slots.len(), 44);
+        assert_eq!(slots.len(), 46);
         assert_eq!(slots.len(), N_CARRIERS);
         assert_eq!(
             slots.into_iter().collect::<Vec<_>>(),
             (0..N_CARRIERS).collect::<Vec<_>>()
         );
-        assert!(carrier_slot(tags::message::MESSAGE_CONTEXT_INFO).is_none());
+        for field in [
+            tags::message::CONVERSATION,
+            tags::message::MESSAGE_CONTEXT_INFO,
+        ] {
+            assert!(carrier_slot(field).is_none());
+            assert!(wrapper_slot(field).is_none());
+        }
         assert!(carrier_slot(tags::message::EPHEMERAL_MESSAGE).is_none());
         assert!(carrier_slot(tags::message::POLL_UPDATE_MESSAGE).is_none());
     }

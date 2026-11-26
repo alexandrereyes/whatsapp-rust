@@ -46,11 +46,10 @@ pub(crate) fn decode_smpl_pulses(
     let pos_per_subfr = p2 / p3;
 
     // --- pulse COUNT ---
-    let total: i32;
-    if p6 != 0 {
+    let total: i32 = if p6 != 0 {
         // WB low-rate: the pulse-count CDF for this voicing class.
         let cdf = cc.n_pulse_count(idx);
-        total = dec.decode_cdf(cdf);
+        dec.decode_cdf(cdf)
     } else {
         // NB (config=0, our path): a TRIANGULAR prior over [0, frame_len4k].
         let l = frame_len4k as u32;
@@ -80,12 +79,18 @@ pub(crate) fn decode_smpl_pulses(
             prev_cum = cum;
             k += 1;
         }
-        total = k as i32;
-    }
+        k as i32
+    };
 
-    // --- recursive binary SPLIT (p3==4 path) ---
+    // --- SPLIT: one level for two subframes (low rate), two levels for four ---
     let mut split = [0i32; 8];
-    if total != 0 {
+    if total != 0 && p3 == 2 {
+        let s0 = smpl_split_3537(dec, cc, total, subfr_len16);
+        if s0 != -1 {
+            split[0] = s0;
+            split[1] = total - s0;
+        }
+    } else if total != 0 {
         let mut sum = (total - subfr_len16 * 2).max(0);
         let lo = (total - 80).max(0);
         if sum < lo {

@@ -8,7 +8,6 @@ use crate::MessageRef;
 use crate::appstate_sync::Mutation;
 use crate::client::Client;
 use crate::client::{AppStateDispatchOutcome, fingerprint_id, redact_jid};
-use anyhow::Result;
 use log::debug;
 use thiserror::Error;
 use wacore::appstate::schemas::{self, IndexPart, Schema};
@@ -23,7 +22,7 @@ use waproto::whatsapp as wa;
 /// Error returned by app-state (syncd) requests — the shared failure domain of
 /// chat actions ([`ChatActions`]), labels ([`crate::Labels`]) and re-syncs
 /// ([`crate::Client::resync_app_state`]).
-#[derive(Debug, Error)]
+#[derive(Error)]
 #[non_exhaustive]
 pub enum AppStateError {
     /// The mutation arguments are invalid (e.g. a past mute timestamp, a
@@ -38,7 +37,20 @@ pub enum AppStateError {
     NotConnected,
     /// Encoding, key lookup, or sending the app-state patch failed.
     #[error("{0}")]
-    Internal(#[from] anyhow::Error),
+    Internal(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl From<crate::client::AppStateSyncFailure> for AppStateError {
+    fn from(error: crate::client::AppStateSyncFailure) -> Self {
+        Self::Internal(Box::new(error))
+    }
+}
+
+impl std::fmt::Debug for AppStateError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 /// WA Web uses `-1` for indefinite mute.
@@ -157,7 +169,7 @@ pub(crate) fn dispatch_chat_mutation_outcome(
 }
 
 pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
-    now: impl FnOnce() -> chrono::DateTime<chrono::Utc>,
+    now: impl FnOnce() -> wacore::time::Timestamp,
     event_bus: &wacore::types::events::CoreEventBus,
     m: &mut Mutation,
     event_full_sync: bool,
@@ -524,18 +536,18 @@ fn is_valid_contact_id(jid: &Jid) -> bool {
     jid.is_pn() && jid.device == 0
 }
 
-pub(crate) fn build_action_index(schema: &Schema, args: &[&str]) -> Result<Vec<u8>> {
+pub(crate) fn build_action_index(schema: &Schema, args: &[&str]) -> Result<Vec<u8>, AppStateError> {
     let non_literal = schema
         .index_parts
         .iter()
         .filter(|p| !matches!(p, IndexPart::Literal { .. }))
         .count();
     if args.len() != non_literal {
-        anyhow::bail!(
+        return Err(AppStateError::InvalidRequest(format!(
             "index args for action '{}': expected {non_literal}, got {}",
             schema.name,
             args.len()
-        );
+        )));
     }
     let mut parts: Vec<&str> = Vec::with_capacity(schema.index_parts.len());
     let mut it = args.iter();
@@ -545,7 +557,7 @@ pub(crate) fn build_action_index(schema: &Schema, args: &[&str]) -> Result<Vec<u
             _ => parts.push(it.next().expect("arg count checked above")),
         }
     }
-    Ok(serde_json::to_vec(&parts)?)
+    serde_json::to_vec(&parts).map_err(|e| AppStateError::Internal(Box::new(e)))
 }
 
 /// Access via `client.chat_actions()`.
@@ -1038,14 +1050,14 @@ impl Client {
             .backend
             .get_latest_sync_key_id()
             .await
-            .map_err(|e| anyhow::anyhow!(e))?
+            .map_err(|e| AppStateError::Internal(Box::new(e)))?
             .ok_or_else(|| {
                 AppStateError::InvalidRequest("no app state sync key available".into())
             })?;
         let keys = proc
             .get_app_state_key(&key_id)
             .await
-            .map_err(|e| AppStateError::Internal(e.into()))?;
+            .map_err(|e| AppStateError::Internal(Box::new(e)))?;
 
         let mut iv = [0u8; 16];
         rand::make_rng::<rand::rngs::StdRng>().fill_bytes(&mut iv);
@@ -1948,8 +1960,8 @@ mod registry_tests {
     /// An event's name, `timestamp` and `action_timestamp`.
     type Stamps = (
         &'static str,
-        chrono::DateTime<chrono::Utc>,
-        Option<chrono::DateTime<chrono::Utc>>,
+        wacore::time::Timestamp,
+        Option<wacore::time::Timestamp>,
     );
 
     /// The timestamps of every event the mutations dispatch.
@@ -2004,12 +2016,12 @@ mod registry_tests {
     #[test]
     fn a_missing_timestamp_is_absent_on_every_chat_event() {
         for (event, timestamp, action_timestamp) in dispatched_timestamps(None) {
-            assert_eq!(timestamp, chrono::DateTime::UNIX_EPOCH, "{event}");
+            assert_eq!(timestamp, wacore::time::Timestamp::UNIX_EPOCH, "{event}");
             assert_eq!(action_timestamp, None, "{event}");
         }
     }
 
-    /// A timestamp `DateTime` cannot hold is no more an instant than a missing
+    /// A timestamp `Timestamp` cannot hold is no more an instant than a missing
     /// one, whatever `timestamp` falls back to.
     #[test]
     fn an_out_of_range_timestamp_is_absent_on_every_chat_event() {

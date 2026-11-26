@@ -34,11 +34,14 @@ struct OwnershipCallbackCache {
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl wacore::store::CacheStore for OwnershipCallbackCache {
-    async fn get(&self, namespace: &str, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
-        anyhow::ensure!(
-            !self.read_error.load(std::sync::atomic::Ordering::Acquire),
-            "synthetic cache read failure"
-        );
+    async fn get(
+        &self,
+        namespace: &str,
+        key: &str,
+    ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
+        if self.read_error.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(std::io::Error::other("synthetic cache read failure").into());
+        }
         Ok(self
             .rows
             .lock()
@@ -53,12 +56,14 @@ impl wacore::store::CacheStore for OwnershipCallbackCache {
         key: &str,
         value: &[u8],
         _: Option<Duration>,
-    ) -> anyhow::Result<()> {
+    ) -> crate::cache_store::CacheResult<()> {
         use std::sync::atomic::Ordering;
         self.sets.fetch_add(1, Ordering::Relaxed);
         let hook = self.set_hook.lock().unwrap().take();
         if let Some(hook) = hook {
-            hook().await?;
+            hook()
+                .await
+                .map_err(|error| crate::CacheError::from_boxed(error.into_boxed_dyn_error()))?;
         }
         if self.enabled.load(Ordering::Acquire) && !self.taken.swap(true, Ordering::AcqRel) {
             let manager = self.manager.lock().unwrap().upgrade().unwrap();
@@ -83,7 +88,7 @@ impl wacore::store::CacheStore for OwnershipCallbackCache {
         Ok(())
     }
 
-    async fn delete(&self, namespace: &str, key: &str) -> anyhow::Result<()> {
+    async fn delete(&self, namespace: &str, key: &str) -> crate::cache_store::CacheResult<()> {
         use std::sync::atomic::Ordering;
         if self.delete_enabled.load(Ordering::Acquire) && !self.taken.swap(true, Ordering::AcqRel) {
             let manager = self.manager.lock().unwrap().upgrade().unwrap();
@@ -108,12 +113,14 @@ impl wacore::store::CacheStore for OwnershipCallbackCache {
         }
         let hook = self.delete_hook.lock().unwrap().take();
         if let Some(hook) = hook {
-            hook().await?;
+            hook()
+                .await
+                .map_err(|error| crate::CacheError::from_boxed(error.into_boxed_dyn_error()))?;
         }
         Ok(())
     }
 
-    async fn clear(&self, namespace: &str) -> anyhow::Result<()> {
+    async fn clear(&self, namespace: &str) -> crate::cache_store::CacheResult<()> {
         self.rows
             .lock()
             .unwrap()
@@ -537,7 +544,10 @@ async fn check_hosted_rotation_eviction(case: EvictionCase) {
         let user = user.clone();
         tokio::spawn(async move {
             if matches!(case, EvictionCase::StrictAliasChanged) {
-                return client.refresh_user_devices(vec![user]).await;
+                return client
+                    .refresh_user_devices(vec![user])
+                    .await
+                    .map_err(anyhow::Error::from);
             }
             client
                 .signal()
@@ -801,6 +811,10 @@ async fn check_hosted_rotation_eviction(case: EvictionCase) {
                 | EvictionCase::ReadError
         );
         assert_eq!(result.is_err(), rejected, "{case:?}: {result:?}");
+        if matches!(case, EvictionCase::ReadError) {
+            let error = result.as_ref().unwrap_err();
+            assert!(error.chain().any(|source| source.is::<std::io::Error>()));
+        }
         let expected = if matches!(case, EvictionCase::RetiredPrimary) {
             None
         } else if rejected {
@@ -1231,12 +1245,7 @@ async fn adv_review_round7_recovery_cannot_refresh_another_hosted_rows_epoch() {
     let iq = decode_sent_iq(&transport, 0).await;
     let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
     answer_iq(&client, &id, &response).await;
-    let failure = query
-        .await
-        .unwrap()
-        .unwrap_err()
-        .downcast::<DeviceListAdvError>()
-        .unwrap();
+    let failure = query.await.unwrap().unwrap_err().into_adv_error().unwrap();
     assert_eq!(failure.authentication_epoch, epoch);
     let generation = client.device_topology.current();
     client
@@ -1707,7 +1716,11 @@ async fn adv_review_round6_cancelled_registry_publication_retains_custom_store_a
     #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
     #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
     impl wacore::store::CacheStore for DelayedStore {
-        async fn get(&self, namespace: &str, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        async fn get(
+            &self,
+            namespace: &str,
+            key: &str,
+        ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
             Ok(self
                 .rows
                 .lock()
@@ -1722,7 +1735,7 @@ async fn adv_review_round6_cancelled_registry_publication_retains_custom_store_a
             key: &str,
             value: &[u8],
             _: Option<Duration>,
-        ) -> anyhow::Result<()> {
+        ) -> crate::cache_store::CacheResult<()> {
             let key = (namespace.to_owned(), key.to_owned());
             if self.taken.swap(true, Ordering::AcqRel) {
                 self.rows.lock().unwrap().insert(key, value.to_vec());
@@ -1749,10 +1762,11 @@ async fn adv_review_round6_cancelled_registry_publication_retains_custom_store_a
             }));
             receive
                 .await
-                .map_err(|_| anyhow::anyhow!("synthetic cache worker stopped"))?
+                .map_err(|_| std::io::Error::other("synthetic cache worker stopped"))?
+                .map_err(|error| crate::CacheError::from_boxed(error.into_boxed_dyn_error()))
         }
 
-        async fn delete(&self, namespace: &str, key: &str) -> anyhow::Result<()> {
+        async fn delete(&self, namespace: &str, key: &str) -> crate::cache_store::CacheResult<()> {
             self.rows
                 .lock()
                 .unwrap()
@@ -1760,7 +1774,7 @@ async fn adv_review_round6_cancelled_registry_publication_retains_custom_store_a
             Ok(())
         }
 
-        async fn clear(&self, namespace: &str) -> anyhow::Result<()> {
+        async fn clear(&self, namespace: &str) -> crate::cache_store::CacheResult<()> {
             self.rows
                 .lock()
                 .unwrap()
@@ -3160,6 +3174,29 @@ async fn ordinary_rotation_recovers_only_with_a_fresh_authenticated_primary() {
                     let primary_session = seed_fresh_session(&client, &user).await;
                     let companion_session = seed_fresh_session(&client, &user.with_device(2)).await;
                     let alias_primary_session = seed_fresh_session(&client, &alias).await;
+                    let mut status_addresses: Vec<_> =
+                        [&primary_session, &alias_primary_session, &companion_session]
+                            .into_iter()
+                            .map(|address| {
+                                wacore::types::jid::status_session_address(address).unwrap()
+                            })
+                            .collect();
+                    status_addresses.push(
+                        wacore::types::jid::status_session_address(
+                            &user.with_device(3).to_protocol_address(),
+                        )
+                        .unwrap(),
+                    );
+                    for address in &status_addresses {
+                        client.signal_cache.put_identity(address, &old_key).await;
+                        client
+                            .signal_cache
+                            .put_session(
+                                address,
+                                wacore::libsignal::protocol::SessionRecord::new_fresh(),
+                            )
+                            .await;
+                    }
                     let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
                     let response = adv_wire_response(&user, signed_list(&account, embedded_key));
                     let task = {
@@ -3241,6 +3278,20 @@ async fn ordinary_rotation_recovers_only_with_a_fresh_authenticated_primary() {
                         .unwrap()
                         .unwrap();
                     if matches!(outcome, Outcome::Rotated) {
+                        for address in &status_addresses {
+                            assert!(!has_session(&client, address).await);
+                            assert!(
+                                client
+                                    .signal_cache
+                                    .get_identity(
+                                        address,
+                                        &*client.persistence_manager.get_device_snapshot().backend
+                                    )
+                                    .await
+                                    .unwrap()
+                                    .is_none()
+                            );
+                        }
                         assert_eq!(result.unwrap(), vec![user.clone(), user.with_device(2)]);
                         assert_eq!(
                             client.cached_adv_account_identity(&user).await.unwrap(),
@@ -3256,6 +3307,21 @@ async fn ordinary_rotation_recovers_only_with_a_fresh_authenticated_primary() {
                         assert!(collector.events().iter().any(|event| matches!(&**event,
                         Event::IdentityChange(change) if change.implicit)));
                     } else {
+                        for address in &status_addresses {
+                            assert!(has_session(&client, address).await);
+                            assert_eq!(
+                                client
+                                    .signal_cache
+                                    .get_identity(
+                                        address,
+                                        &*client.persistence_manager.get_device_snapshot().backend
+                                    )
+                                    .await
+                                    .unwrap()
+                                    .as_deref(),
+                                Some(old_key.as_slice())
+                            );
+                        }
                         assert!(result.is_err(), "{outcome:?} must fail closed");
                         assert_eq!(
                             client.cached_adv_account_identity(&user).await.unwrap(),
@@ -3581,6 +3647,154 @@ async fn stale_reverse_alias_cannot_supply_an_adv_primary() {
     client.signal_shutdown_sync();
 }
 
+#[tokio::test]
+async fn group_refresh_anchor_lookups_overlap_and_keep_the_unavailable_members_devices() {
+    let (client, transport) = create_iq_test_client().await;
+    let users: Vec<_> = (0..=crate::prekeys::ADV_BOOTSTRAP_CONCURRENCY)
+        .map(|i| Jid::pn(format!("1202555{:04}", 110 + i)))
+        .collect();
+    let unavailable = &users[0];
+    client
+        .update_device_list(DeviceListRecord {
+            user: unavailable.user.as_str().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(3, Some(1))].into(),
+            raw_id: Some(1),
+            timestamp: 1,
+            phash: None,
+        })
+        .await
+        .unwrap();
+    let refresh = {
+        let client = client.clone();
+        let users = users.clone();
+        tokio::spawn(async move {
+            let response = DeviceListResponse {
+                device_lists: users
+                    .iter()
+                    .flat_map(|user| migration_response(user).device_lists)
+                    .collect(),
+                lid_mappings: vec![],
+            };
+            client
+                .try_process_group_device_list_response(
+                    &response,
+                    &users,
+                    client.device_topology.current(),
+                )
+                .await
+        })
+    };
+    for (chunk, window) in users
+        .chunks(crate::prekeys::ADV_BOOTSTRAP_CONCURRENCY)
+        .enumerate()
+    {
+        let mut requests = vec![];
+        for offset in 0..window.len() {
+            let frame = chunk * crate::prekeys::ADV_BOOTSTRAP_CONCURRENCY + offset;
+            let iq = decode_sent_iq(&transport, frame).await;
+            let node = iq.get();
+            let user = node
+                .get_optional_child("key")
+                .unwrap()
+                .get_optional_child("user")
+                .unwrap()
+                .attrs()
+                .optional_jid("jid")
+                .unwrap();
+            let id = node.attrs().optional_string("id").unwrap().into_owned();
+            requests.push((user, id));
+        }
+        // All requests in this window reached the transport before its first reply.
+        assert_eq!(
+            transport.sent_count(),
+            chunk * crate::prekeys::ADV_BOOTSTRAP_CONCURRENCY + window.len()
+        );
+        for (user, id) in requests.into_iter().rev() {
+            let reply = if user == *unavailable {
+                NodeBuilder::new("iq")
+                    .attr("type", "result")
+                    .children([NodeBuilder::new("list").build()])
+                    .build()
+            } else {
+                primary_response(&user, crate::test_utils::adv_test_account(), true)
+            };
+            answer_iq(&client, &id, &reply).await;
+        }
+    }
+    let devices = refresh.await.unwrap().unwrap().unwrap();
+    assert!(devices.contains(&unavailable.with_device(3)));
+    assert!(!devices.contains(&unavailable.with_device(7)));
+    assert!(
+        client
+            .cached_adv_account_identity(unavailable)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for user in &users[1..] {
+        assert!(devices.contains(&user.with_device(7)));
+    }
+    assert_eq!(transport.sent_count(), users.len());
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
+async fn group_refresh_anchor_request_errors_and_strict_missing_bundles_abort_publication() {
+    for mode in [
+        DeviceListApplyMode::GroupRefresh,
+        DeviceListApplyMode::StrictRefresh,
+    ] {
+        let (client, transport) = create_iq_test_client().await;
+        let warm = Jid::pn("12025550121");
+        let cold = Jid::pn("12025550122");
+        crate::test_utils::seed_adv_primary(&client, &warm).await;
+        let mut response = migration_response(&warm);
+        response
+            .device_lists
+            .extend(migration_response(&cold).device_lists);
+        let refresh = {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client
+                    .apply_device_list_response(&response, mode, None, None)
+                    .await
+            })
+        };
+        let iq = decode_sent_iq(&transport, 0).await;
+        let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+        let reply = if mode == DeviceListApplyMode::GroupRefresh {
+            NodeBuilder::new("iq")
+                .attr("type", "error")
+                .children([NodeBuilder::new("error").attr("code", "503").build()])
+                .build()
+        } else {
+            NodeBuilder::new("iq")
+                .attr("type", "result")
+                .children([NodeBuilder::new("list").build()])
+                .build()
+        };
+        answer_iq(&client, &id, &reply).await;
+        let error = refresh.await.unwrap().unwrap_err();
+        if mode == DeviceListApplyMode::GroupRefresh {
+            assert!(
+                crate::error::ErrorChainExt::sources(&error).any(|source| matches!(
+                    source.downcast_ref::<IqError>(),
+                    Some(IqError::ServerError { code: 503, .. })
+                )),
+                "{error:#}"
+            );
+        } else {
+            assert!(
+                crate::error::ErrorChainExt::sources(&error)
+                    .any(|source| source.is::<crate::prekeys::AdvPrimaryBundleError>()),
+                "{error:#}"
+            );
+        }
+        assert!(client.load_device_record_for_jid(&warm).await.is_none());
+        client.signal_shutdown_sync();
+    }
+}
+
 /// Reject one contact's trust conflict while valid and omitted peers keep fanout.
 #[tokio::test]
 async fn group_identity_conflicts_retain_only_the_affected_contact() {
@@ -3767,6 +3981,86 @@ async fn group_identity_conflicts_retain_only_the_affected_contact() {
     }
 }
 
+/// One member whose PN and LID primaries disagree must not block the fanout
+/// of a cache-preferred group send (it once muted a 962-member group).
+#[tokio::test]
+async fn group_send_skips_a_cold_contact_with_conflicting_primaries() {
+    use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+    for group in [false, true] {
+        let (client, transport) = create_iq_test_client().await;
+        let bad = Jid::pn("12025550197");
+        let lid = Jid::lid("100000000000197");
+        let good = Jid::pn("12025550198");
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new(
+                lid.user.as_str(),
+                bad.user.as_str(),
+                LearningSource::Usync,
+            ))
+            .await;
+        for user in [&bad, &lid, &good] {
+            crate::test_utils::seed_adv_primary(&client, user).await;
+        }
+        client
+            .signal_cache
+            .put_identity(&lid.to_protocol_address(), &[42; 32])
+            .await;
+        let wires: Vec<_> = [&bad, &good]
+            .into_iter()
+            .map(|user| {
+                adv_wire_response(user, signed_key_index_bytes(vec![1], 1))
+                    .get_optional_child("usync")
+                    .unwrap()
+                    .get_optional_child("list")
+                    .unwrap()
+                    .children()
+                    .unwrap()[0]
+                    .clone()
+            })
+            .collect();
+        let wire = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("usync")
+                .children([NodeBuilder::new("list").children(wires).build()])
+                .build()])
+            .build();
+        let caller = {
+            let client = client.clone();
+            let users = vec![bad.clone(), good.clone()];
+            tokio::spawn(async move {
+                if group {
+                    client.get_group_user_devices_owned(users).await
+                } else {
+                    client
+                        .get_user_devices_owned(users)
+                        .await
+                        .map(|devices| (devices, true))
+                }
+            })
+        };
+        let iq = decode_sent_iq(&transport, 0).await;
+        let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+        answer_iq(&client, &id, &wire).await;
+        let result = tokio::time::timeout(Duration::from_secs(5), caller)
+            .await
+            .unwrap()
+            .unwrap();
+        if group {
+            let (devices, complete) = result.unwrap();
+            assert!(!complete, "a partial fanout must not be memoized");
+            assert!(devices.contains(&good.with_device(2)));
+            assert!(!devices.iter().any(|device| device.user == bad.user));
+        } else {
+            assert!(
+                crate::error::ErrorChainExt::sources(&result.unwrap_err())
+                    .any(|source| source.is::<DeviceListIdentityConflict>())
+            );
+        }
+        client.signal_shutdown_sync();
+    }
+}
+
 /// A cold contact's alias conflict must not prevent valid peers from publishing.
 #[tokio::test]
 async fn group_refresh_publishes_peers_after_a_cold_bootstrap_alias_conflict() {
@@ -3842,6 +4136,76 @@ async fn group_refresh_publishes_peers_after_a_cold_bootstrap_alias_conflict() {
     client.signal_shutdown_sync();
 }
 
+/// A conflicting primary identity (PN and LID have different keys) on one participant
+/// must be marked Rejected in GroupRefresh mode, allowing valid participants to publish.
+#[tokio::test]
+async fn group_refresh_publishes_peers_after_a_primary_identity_conflict() {
+    let (client, transport) = create_iq_test_client().await;
+    let bad_phone = Jid::pn("12025550197");
+    let bad_lid = Jid::lid("100000000000197");
+    let good = Jid::pn("12025550198");
+
+    // Seed good user's primary identity
+    crate::test_utils::seed_adv_primary(&client, &good).await;
+
+    // Seed conflicting identities for bad user's PN and LID
+    crate::test_utils::seed_adv_primary(&client, &bad_phone).await;
+    let other_key = [99u8; 32];
+    client
+        .signal_cache
+        .put_identity(
+            &wacore::types::jid::adv_account_jid(&bad_lid).to_protocol_address(),
+            &other_key,
+        )
+        .await;
+
+    // Add bidirectional alias mapping
+    client
+        .lid_pn_cache
+        .add(&crate::lid_pn_cache::LidPnEntry::new(
+            bad_lid.user.to_string(),
+            bad_phone.user.to_string(),
+            crate::lid_pn_cache::LearningSource::Usync,
+        ))
+        .await;
+
+    for user in [&bad_phone, &good] {
+        client
+            .update_device_list(DeviceListRecord {
+                user: user.user.as_str().into(),
+                devices: [DeviceInfo::new(0, None), DeviceInfo::new(3, Some(1))].into(),
+                raw_id: Some(1),
+                timestamp: 1,
+                phash: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let mut response = migration_response(&bad_phone);
+    response
+        .device_lists
+        .extend(migration_response(&good).device_lists);
+    let users = [bad_phone.clone(), good.clone()];
+
+    let devices = client
+        .apply_device_list_response(
+            &response,
+            DeviceListApplyMode::GroupRefresh,
+            None,
+            Some(&users),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(devices.contains(&good.with_device(7)), "{devices:?}");
+    assert!(!devices.contains(&bad_phone.with_device(7)));
+    assert!(client.load_device_record_for_jid(&good).await.is_some());
+    assert_eq!(transport.sent_count(), 0);
+    client.signal_shutdown_sync();
+}
+
 /// A store fault must not masquerade as a per-contact trust rejection.
 #[tokio::test]
 async fn group_identity_storage_failure_is_not_partial_success() {
@@ -3886,7 +4250,11 @@ async fn group_identity_storage_failure_is_not_partial_success() {
         .try_process_group_device_list_response(&response, &users, client.device_topology.current())
         .await
         .unwrap_err();
-    assert!(format!("{error:#}").contains("synthetic failure before commit"));
+    assert!(crate::ErrorChainExt::sources(&error).any(|cause| {
+        cause
+            .to_string()
+            .contains("synthetic failure before commit")
+    }));
     let error = client
         .apply_device_list_response_inner(
             &response,
@@ -3904,7 +4272,11 @@ async fn group_identity_storage_failure_is_not_partial_success() {
         )
         .await
         .unwrap_err();
-    assert!(format!("{error:#}").contains("synthetic failure before commit"));
+    assert!(crate::ErrorChainExt::sources(&error).any(|cause| {
+        cause
+            .to_string()
+            .contains("synthetic failure before commit")
+    }));
     for user in &users {
         let record = client.load_device_record_for_jid(user).await.unwrap();
         assert_eq!(
@@ -4155,7 +4527,11 @@ async fn migrated_primary_registry_failure_preserves_anchor_and_allows_retry() {
         .process_device_list_response(&response, Freshness::Refresh)
         .await
         .expect_err("the injected registry write rejection must surface");
-    assert!(format!("{error:#}").contains("synthetic failure before commit"));
+    assert!(crate::ErrorChainExt::sources(&error).any(|cause| {
+        cause
+            .to_string()
+            .contains("synthetic failure before commit")
+    }));
     // Existing registry semantics publish the already-verified cache row before
     // the durable write; distinguish that from a committed backend record.
     assert!(client.load_device_record_for_jid(&pn).await.is_some());
@@ -4664,7 +5040,13 @@ async fn bootstrap_malformed_anchor_is_a_storage_error() {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("invalid stored"));
-        assert!(!error.is::<DeviceListIdentityConflict>());
+        assert!(!matches!(
+            error,
+            AdvBootstrapPersistenceError::Persistence(
+                AdvIdentityPersistenceError::Conflict(_)
+                    | AdvIdentityPersistenceError::Account(DeviceListIdentityError::Conflict(_))
+            )
+        ));
         client.signal_shutdown_sync();
     }
 }
@@ -7473,7 +7855,11 @@ async fn adv_review_round2_registry_io_does_not_publish_unadmitted_mapping() {
     );
     assert!(raw.get_lid_mapping(&lid.user).await.unwrap().is_none());
     assert!(raw.get_pn_mapping(&phone.user).await.unwrap().is_none());
-    assert!(format!("{error:#}").contains("synthetic failure before commit"));
+    assert!(crate::ErrorChainExt::sources(&error).any(|cause| {
+        cause
+            .to_string()
+            .contains("synthetic failure before commit")
+    }));
     assert_eq!(
         raw.get_devices(&peer.user).await.unwrap().unwrap().raw_id,
         Some(1)
