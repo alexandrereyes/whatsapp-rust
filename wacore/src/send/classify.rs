@@ -40,6 +40,7 @@ macro_rules! for_each_classified_fp_wrapper {
         $callback!(question_reply_message);
         $callback!(spoiler_message);
         $callback!(lottie_sticker_message);
+        $callback!(audio_sticker_message);
         $callback!(limit_sharing_message);
         $callback!(newsletter_admin_profile_message);
         $callback!(newsletter_admin_profile_message_v2);
@@ -701,6 +702,13 @@ mod history_wrapper_tests {
                     proto
                 })
             }),
+            ("audio_sticker_message", |m| {
+                fp_wrapped(m, |w| {
+                    let mut proto = wa::Message::default();
+                    proto.audio_sticker_message = buffa::MessageField::some(w);
+                    proto
+                })
+            }),
             ("limit_sharing_message", |m| {
                 fp_wrapped(m, |w| {
                     let mut proto = wa::Message::default();
@@ -783,7 +791,7 @@ mod history_wrapper_tests {
                 proto
             }),
         ];
-        assert_eq!(wrappers.len(), 30, "one row per traversed wrapper");
+        assert_eq!(wrappers.len(), 31, "one row per traversed wrapper");
         for (name, wrap) in wrappers {
             for payload in [history_bundle(), history_notice()] {
                 assert!(
