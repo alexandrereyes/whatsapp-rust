@@ -19,6 +19,26 @@
 /// directly would require version-matching this crate exactly.
 pub use buffa;
 
+/// Construct a non-exhaustive generated message from its default (or a base),
+/// assigning only the named public fields.
+#[macro_export]
+macro_rules! proto {
+    (@value $field:ident) => { $field };
+    (@value $field:ident $value:expr) => { $value };
+    ($ty:path {}) => { <$ty>::default() };
+    ($ty:path { $($field:ident $(: $value:expr)?),+ $(,)? }) => {{
+
+        let mut proto = <$ty>::default();
+        $(proto.$field = $crate::proto!(@value $field $($value)?);)*
+        proto
+    }};
+    ($ty:path { $($field:ident $(: $value:expr)?,)* ..$base:expr }) => {{
+        let mut proto: $ty = $base;
+        $(proto.$field = $crate::proto!(@value $field $($value)?);)*
+        proto
+    }};
+}
+
 pub mod whatsapp {
     // disallowed_methods: the generated impls call the buffa trait methods on
     // nested messages; that IS the pinned instantiation.
@@ -439,6 +459,21 @@ pub mod codec {
     #[inline(never)]
     pub fn syncd_patch_to_vec(patch: &whatsapp::SyncdPatch) -> Vec<u8> {
         patch.encode_to_vec()
+    }
+
+    #[inline(never)]
+    pub fn sync_action_value_to_vec(value: &whatsapp::SyncActionValue) -> Vec<u8> {
+        value.encode_to_vec()
+    }
+
+    #[inline(never)]
+    pub fn syncd_snapshot_to_vec(snapshot: &whatsapp::SyncdSnapshot) -> Vec<u8> {
+        snapshot.encode_to_vec()
+    }
+
+    #[inline(never)]
+    pub fn syncd_snapshot_recovery_to_vec(recovery: &whatsapp::SyncdSnapshotRecovery) -> Vec<u8> {
+        recovery.encode_to_vec()
     }
 
     #[inline(never)]

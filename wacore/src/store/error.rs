@@ -3,6 +3,14 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum StoreError {
+    #[error("atomic app-state capture is not implemented")]
+    AppStateCaptureUnsupported,
+
+    #[error("app-state capture checkpoint conflict")]
+    AppStateCaptureConflict,
+
+    #[error("invalid app-state capture envelope or receipt")]
+    AppStateCaptureInvalidEnvelope,
     #[error("I/O error")]
     Io(#[from] std::io::Error),
 

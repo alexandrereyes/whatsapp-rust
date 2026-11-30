@@ -438,6 +438,8 @@ impl Equivalent<MsgGroupKey> for MsgGroupKeyRef<'_> {
 /// Inner state protected by the mutex.
 #[derive(Default)]
 struct InMemoryState {
+    capture_namespace: u64,
+
     // --- Signal ---
     identities: HashMap<String, [u8; 32]>,
     sessions: HashMap<String, Bytes>,
@@ -449,6 +451,12 @@ struct InMemoryState {
     sync_keys: HashMap<Vec<u8>, AppStateSyncKey>,
     latest_sync_key_id: Option<Vec<u8>>,
     versions: HashMap<String, HashState>,
+    capture_revisions: HashMap<String, u64>,
+    capture_known: HashMap<String, bool>,
+    capture_head: HashMap<String, bool>,
+    // Retained in RAM for this backend's lifetime, like every other record.
+    capture_journal: Vec<AppStateCommitV1>,
+    capture_receipts: HashMap<(String, Vec<u8>), (serde_json::Value, AppStateCheckpointV1)>,
     /// Raw value MACs indexed by [`MutationMacKey`].
     mutation_macs: MutationMacMap,
 
@@ -513,6 +521,7 @@ const MAX_MSG_SECRETS: usize = 8192;
 /// Thread-safe and runtime-agnostic (uses [`async_lock::Mutex`]).
 /// All data is ephemeral — it lives only as long as this struct.
 pub struct InMemoryBackend {
+    journal: bool,
     #[cfg(feature = "instance-clock")]
     clock: Option<Arc<dyn crate::time::Clock>>,
     state: Mutex<InMemoryState>,
@@ -616,8 +625,24 @@ impl InMemoryBackend {
 
     /// Create a new, empty in-memory store.
     pub fn new() -> Self {
+        Self::with_capture(false)
+    }
+
+    /// Retain replayable app-state writes and CAS receipts for this backend's lifetime.
+    pub fn with_app_state_journal() -> Self {
+        Self::with_capture(true)
+    }
+
+    fn with_capture(journal: bool) -> Self {
         Self {
-            state: Mutex::new(InMemoryState::default()),
+            journal,
+            state: Mutex::new(InMemoryState {
+                capture_namespace: {
+                    static NEXT: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(1);
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                },
+                ..Default::default()
+            }),
             #[cfg(feature = "instance-clock")]
             clock: None,
             #[cfg(any(test, feature = "test-util"))]
@@ -992,9 +1017,172 @@ impl SignalStore for InMemoryBackend {
 // AppSyncStore
 // ---------------------------------------------------------------------------
 
+#[path = "in_memory_journal.rs"]
+mod journal;
+use journal::*;
+
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl AppSyncStore for InMemoryBackend {
+    fn app_state_capture_capability_v1(&self) -> AppStateCaptureCapabilityV1 {
+        if self.journal {
+            AppStateCaptureCapabilityV1::AtomicJournalV1
+        } else {
+            AppStateCaptureCapabilityV1::Unsupported
+        }
+    }
+    async fn app_state_checkpoint_v1(&self, name: &str) -> Result<AppStateCheckpointV1> {
+        if !self.journal {
+            return Err(crate::store::error::StoreError::AppStateCaptureUnsupported);
+        }
+        let s = self.state.lock().await;
+        Ok(memory_checkpoint(&s, name))
+    }
+
+    async fn commit_app_state_v1(&self, commit: &AppStateCommitV1) -> Result<AppStateCheckpointV1> {
+        use crate::store::error::StoreError;
+        if !self.journal {
+            return Err(StoreError::AppStateCaptureUnsupported);
+        }
+        commit.expected.require_atomic_token()?;
+        if commit.collection.is_empty() {
+            return Err(StoreError::AppStateCaptureInvalidEnvelope);
+        }
+        let fingerprint = memory_capture_value(commit);
+        let name = &commit.collection;
+        let key = (
+            name.clone(),
+            commit
+                .expected
+                .token
+                .as_ref()
+                .ok_or(StoreError::AppStateCaptureInvalidEnvelope)?
+                .0
+                .clone(),
+        );
+        let mut s = self.state.lock().await;
+        if let Some((saved, receipt)) = s.capture_receipts.get(&key) {
+            return if *saved == fingerprint {
+                Ok(receipt.clone())
+            } else {
+                Err(StoreError::AppStateCaptureConflict)
+            };
+        }
+        let current = memory_checkpoint(&s, name);
+        if current.token != commit.expected.token
+            || memory_state_value(&current.state) != memory_state_value(&commit.expected.state)
+        {
+            return Err(StoreError::AppStateCaptureConflict);
+        }
+        let revision = s
+            .capture_revisions
+            .get(name)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(StoreError::AppStateCaptureInvalidEnvelope)?;
+        // All fallible validation precedes changes under this one mutex.
+        match &commit.write {
+            AppStateWriteV1::Replace {
+                reason,
+                source,
+                complete,
+                ..
+            } => {
+                let valid = matches!(
+                    (reason, source),
+                    (
+                        AppStateReplaceReasonV1::Snapshot,
+                        AppStateSourceV1::SnapshotProto(_)
+                    ) | (
+                        AppStateReplaceReasonV1::PeerRecovery,
+                        AppStateSourceV1::PeerRecoveryProto(_)
+                    ) | (
+                        AppStateReplaceReasonV1::Genesis,
+                        AppStateSourceV1::PatchProto(_)
+                    ) | (
+                        AppStateReplaceReasonV1::EmptyBootstrap,
+                        AppStateSourceV1::None
+                    )
+                );
+                if !valid || *complete != (*reason == AppStateReplaceReasonV1::PeerRecovery) {
+                    return Err(StoreError::AppStateCaptureInvalidEnvelope);
+                }
+            }
+            AppStateWriteV1::Patch { source, .. }
+                if !matches!(source, AppStateSourceV1::PatchProto(_)) =>
+            {
+                return Err(StoreError::AppStateCaptureInvalidEnvelope);
+            }
+            AppStateWriteV1::PageEnd { state, .. } => {
+                let Some(mut expected) = current.state.clone() else {
+                    return Err(StoreError::AppStateCaptureInvalidEnvelope);
+                };
+                if expected.bootstrapped && !state.bootstrapped {
+                    return Err(StoreError::AppStateCaptureInvalidEnvelope);
+                }
+                expected.bootstrapped = state.bootstrapped;
+                if s.capture_known.get(name) != Some(&true)
+                    || memory_state_value(&Some(expected))
+                        != memory_state_value(&Some(state.clone()))
+                {
+                    return Err(StoreError::AppStateCaptureInvalidEnvelope);
+                }
+            }
+            _ => {}
+        }
+        match &commit.write {
+            AppStateWriteV1::Reset => {
+                s.versions.remove(name);
+                s.mutation_macs.retain(|k, _| k.collection.as_ref() != name);
+                s.capture_known.insert(name.clone(), false);
+                s.capture_head.insert(name.clone(), false);
+            }
+            AppStateWriteV1::Replace {
+                state,
+                macs,
+                complete,
+                ..
+            } => {
+                s.mutation_macs.retain(|k, _| k.collection.as_ref() != name);
+                for mac in macs {
+                    memory_insert_mac(&mut s, name, mac);
+                }
+                s.versions.insert(name.clone(), state.clone());
+                s.capture_known.insert(name.clone(), true);
+                s.capture_head.insert(name.clone(), *complete);
+            }
+            AppStateWriteV1::Patch {
+                state,
+                removed_index_macs,
+                added,
+                ..
+            } => {
+                for mac in removed_index_macs {
+                    s.mutation_macs.remove(&MutationMacKeyRef {
+                        collection: name,
+                        index_mac: mac,
+                    });
+                }
+                for mac in added {
+                    memory_insert_mac(&mut s, name, mac);
+                }
+                s.versions.insert(name.clone(), state.clone());
+                s.capture_head.insert(name.clone(), false);
+            }
+            AppStateWriteV1::PageEnd { state, at_head } => {
+                s.versions.insert(name.clone(), state.clone());
+                s.capture_head.insert(name.clone(), *at_head);
+            }
+        }
+        s.capture_revisions.insert(name.clone(), revision);
+        s.capture_journal.push(commit.clone());
+        let receipt = memory_checkpoint(&s, name);
+        s.capture_receipts
+            .insert(key, (fingerprint, receipt.clone()));
+        Ok(receipt)
+    }
+
     async fn get_sync_key(&self, key_id: &[u8]) -> Result<Option<AppStateSyncKey>> {
         Ok(self.state.lock().await.sync_keys.get(key_id).cloned())
     }
@@ -1011,11 +1199,17 @@ impl AppSyncStore for InMemoryBackend {
     }
 
     async fn delete_version(&self, name: &str) -> Result<()> {
+        if self.journal {
+            return Err(crate::store::error::StoreError::AppStateCaptureUnsupported);
+        }
         self.state.lock().await.versions.remove(name);
         Ok(())
     }
 
     async fn set_version(&self, name: &str, state: HashState) -> Result<()> {
+        if self.journal {
+            return Err(crate::store::error::StoreError::AppStateCaptureUnsupported);
+        }
         self.state
             .lock()
             .await
@@ -1030,6 +1224,9 @@ impl AppSyncStore for InMemoryBackend {
         _version: u64,
         mutations: &[AppStateMutationMAC],
     ) -> Result<()> {
+        if self.journal {
+            return Err(crate::store::error::StoreError::AppStateCaptureUnsupported);
+        }
         let mut s = self.state.lock().await;
         for m in mutations {
             // Straight from the borrowed rows: no intermediate `Vec`, so the
@@ -1059,6 +1256,9 @@ impl AppSyncStore for InMemoryBackend {
     }
 
     async fn delete_mutation_macs(&self, name: &str, index_macs: &[Vec<u8>]) -> Result<()> {
+        if self.journal {
+            return Err(crate::store::error::StoreError::AppStateCaptureUnsupported);
+        }
         let mut s = self.state.lock().await;
         for im in index_macs {
             s.mutation_macs.remove(&MutationMacKeyRef {
@@ -1076,6 +1276,9 @@ impl AppSyncStore for InMemoryBackend {
         removed_index_macs: &[Vec<u8>],
         added: &[AppStateMutationMAC],
     ) -> Result<()> {
+        if self.journal {
+            return Err(crate::store::error::StoreError::AppStateCaptureUnsupported);
+        }
         let mut s = self.state.lock().await;
         s.versions.insert(name.to_string(), state);
         for index_mac in removed_index_macs {
@@ -1097,6 +1300,9 @@ impl AppSyncStore for InMemoryBackend {
     }
 
     async fn clear_mutation_macs(&self, name: &str) -> Result<()> {
+        if self.journal {
+            return Err(crate::store::error::StoreError::AppStateCaptureUnsupported);
+        }
         self.state
             .lock()
             .await
@@ -1941,8 +2147,7 @@ impl DeviceStore for InMemoryBackend {
     /// [`HeapSize`](crate::stats::HeapSize) semantics. Both understate.
     async fn resource_report(&self) -> crate::stats::StorageResourceReport {
         let state = self.state.lock().await;
-        let mut bytes = 0usize;
-        let mut rows = 0u64;
+        let (mut bytes, mut rows) = capture_memory(&state);
 
         macro_rules! account {
             ($map:expr, $payload:expr) => {{
@@ -4371,3 +4576,7 @@ mod tests {
         assert_eq!(report.total_bytes(), 0, "an absent figure totals as zero");
     }
 }
+
+#[cfg(test)]
+#[path = "in_memory_capture_tests.rs"]
+mod capture_tests;

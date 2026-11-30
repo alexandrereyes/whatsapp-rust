@@ -8,6 +8,10 @@
 //! - [`DeviceStore`]: Device persistence operations
 
 use crate::appstate::hash::HashState;
+pub use crate::store::app_state_capture::{
+    AppStateCaptureCapabilityV1, AppStateCheckpointV1, AppStateCommitV1, AppStateReplaceReasonV1,
+    AppStateSourceV1, AppStateStoreTokenV1, AppStateWriteV1, commit_app_state_checked_v1,
+};
 use crate::store::error::Result;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -942,6 +946,26 @@ pub trait SignalStore: Send + Sync {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait AppSyncStore: Send + Sync {
+    /// Opt in only if every cursor/MAC write is coupled to a journal receipt.
+    fn app_state_capture_capability_v1(&self) -> AppStateCaptureCapabilityV1 {
+        AppStateCaptureCapabilityV1::Unsupported
+    }
+
+    /// Atomic implementations must return state and a nonempty token from one
+    /// consistent read, even when no version exists. Never infer a token from
+    /// the WhatsApp version alone: reset may bring it back to the same value.
+    async fn app_state_checkpoint_v1(&self, _name: &str) -> Result<AppStateCheckpointV1> {
+        Err(crate::store::error::StoreError::AppStateCaptureUnsupported)
+    }
+
+    /// No sequential default: that would falsely advertise atomic capture.
+    /// See store::app_state_capture for CAS, idempotence and receipt semantics.
+    async fn commit_app_state_v1(
+        &self,
+        _commit: &AppStateCommitV1,
+    ) -> Result<AppStateCheckpointV1> {
+        Err(crate::store::error::StoreError::AppStateCaptureUnsupported)
+    }
     /// Get an app state sync key by ID.
     async fn get_sync_key(&self, key_id: &[u8]) -> Result<Option<AppStateSyncKey>>;
 

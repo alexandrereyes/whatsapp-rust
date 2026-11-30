@@ -1,4 +1,7 @@
 pub mod ab_props;
+pub mod app_state_capture;
+#[cfg(any(test, feature = "test-util"))]
+pub mod app_state_fixture;
 pub mod cache;
 pub mod commands;
 pub mod device;
