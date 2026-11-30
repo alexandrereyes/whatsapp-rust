@@ -107,6 +107,21 @@ committed its cursor, publish its mutations even if that scope retired during
 the write. History-sync receipt timing differs for ordinary delivery, capture
 and durable replay. Preserve those boundaries when adding adapter effects.
 
+SQLite uses the original `AppSyncStore` protocol: atomic cursor/MAC updates
+for a patch, version last when replacing a snapshot, no application journal.
+Backends opting into `AtomicJournalV1` must instead commit the replay envelope,
+cursor and MACs together and compare the checkpoint token in that transaction.
+Capture errors never retry through the cursor-only API. Snapshot, genesis and
+empty bootstrap need a terminal page marker; successful peer recovery is a
+complete replacement. A reset invalidates the token even for an absent cursor.
+
+Both modes dispatch recognized mutations as ordinary SDK events after commit.
+The SDK does not read or acknowledge an application's journal. Crash recovery
+of facts between protocol commit and event delivery needs a consumer with its
+own durable per-account/collection revision. A journal row can also be the
+receipt for an identical retried commit: projection alone does not make the
+row safe to delete.
+
 ## Public contract changes
 
 Public modules, re-exports, generated models, macro output and dependency types

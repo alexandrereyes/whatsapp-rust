@@ -310,6 +310,11 @@ impl AppStateMutationPersistence for AppStateClientPersistence {
     }
 }
 
+mod label_send;
+
+#[cfg(test)]
+mod inline_snapshot_capture_tests;
+
 const APP_STATE_KEY_REQUEST_DEDUP: Duration = Duration::from_secs(24 * 3600);
 const APP_STATE_KEY_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const APP_STATE_KEY_PARTIAL_RETRY: Duration = Duration::from_secs(10);
@@ -762,6 +767,38 @@ fn app_state_sync_node(collections: Vec<Node>, authoritative: bool) -> Node {
         builder.build()
     }
 }
+fn app_state_patch_iq(
+    collection_name: &str,
+    base_version: u64,
+    mut patch_bytes: Vec<u8>,
+    authoritative: bool,
+) -> Result<crate::request::InfoQuery<'static>, buffa::DecodeError> {
+    if authoritative {
+        // Zapo's resolveDeviceIndex includes primary device zero. This
+        // field is added after the MACs; other profiles retain omission.
+        let mut patch = waproto::codec::syncd_patch_decode(&patch_bytes)?;
+        patch.device_index = Some(0);
+        patch_bytes = waproto::codec::syncd_patch_to_vec(&patch);
+    }
+
+    let collection_node = NodeBuilder::new("collection")
+        .attr("name", collection_name)
+        .attr("version", base_version)
+        .attr("return_snapshot", "false")
+        .children([NodeBuilder::new("patch").bytes(patch_bytes).build()])
+        .build();
+    let sync_node = app_state_sync_node(vec![collection_node], authoritative);
+    Ok(crate::request::InfoQuery {
+        namespace: "w:sync:app:state",
+        query_type: crate::request::InfoQueryType::Set,
+        to: server_jid().clone(),
+        target: None,
+        id: None,
+        content: Some(wacore_binary::NodeContent::Nodes(vec![sync_node])),
+        timeout: None,
+    })
+}
+
 fn discard_authoritative_snapshot(
     list: &mut wacore::appstate::patch_decode::PatchList,
     authoritative: bool,
@@ -1844,6 +1881,28 @@ impl Client {
         name: WAPatchName,
         scope: SyncScope,
     ) -> Result<StandDown, AppStateSyncFailure> {
+        use wacore::store::traits::{
+            AppStateCaptureCapabilityV1, AppStateCommitV1, AppStateWriteV1,
+            commit_app_state_checked_v1,
+        };
+        if backend.app_state_capture_capability_v1() == AppStateCaptureCapabilityV1::AtomicJournalV1
+        {
+            let expected = backend.app_state_checkpoint_v1(name.as_str()).await?;
+            if let Err(lost) = self.admits(scope) {
+                return Ok(StandDown::Declined(lost));
+            }
+            // Also reset an absent cursor: concurrent writers must observe a new token.
+            Box::pin(commit_app_state_checked_v1(
+                backend,
+                &AppStateCommitV1 {
+                    collection: name.as_str().into(),
+                    expected,
+                    write: AppStateWriteV1::Reset,
+                },
+            ))
+            .await?;
+            return Ok(StandDown::Done);
+        }
         let Some(state) = backend.get_version(name.as_str()).await? else {
             return Ok(StandDown::Done);
         };
@@ -3176,33 +3235,9 @@ impl Client {
             // Cloned per attempt because a conflict rebuilds the patch against
             // the winner's base; verbs carry one or two mutations, and this only
             // runs on the (rare) conflict path after the first attempt.
-            let (mut patch_bytes, base_version) =
+            let (patch_bytes, base_version) =
                 proc.build_patch(collection_name, mutations.clone()).await?;
-            if authoritative {
-                // Zapo's resolveDeviceIndex includes primary device zero. This
-                // field is added after the MACs; other profiles retain omission.
-                let mut patch = waproto::codec::syncd_patch_decode(&patch_bytes)?;
-                patch.device_index = Some(0);
-                patch_bytes = waproto::codec::syncd_patch_to_vec(&patch);
-            }
-
-            let collection_node = NodeBuilder::new("collection")
-                .attr("name", collection_name)
-                .attr("version", base_version)
-                .attr("return_snapshot", "false")
-                .children([NodeBuilder::new("patch").bytes(patch_bytes).build()])
-                .build();
-            let sync_node = app_state_sync_node(vec![collection_node], authoritative);
-            let iq = crate::request::InfoQuery {
-                namespace: "w:sync:app:state",
-                query_type: crate::request::InfoQueryType::Set,
-                to: server_jid().clone(),
-                target: None,
-                id: None,
-                content: Some(wacore_binary::NodeContent::Nodes(vec![sync_node])),
-                timeout: None,
-            };
-
+            let iq = app_state_patch_iq(collection_name, base_version, patch_bytes, authoritative)?;
             let resp = self.send_iq(iq).await?;
             let resp = resp.get().to_owned();
             // Absence and malformation are different answers. A response with no
@@ -3341,7 +3376,10 @@ impl Client {
         // The error tag described the send; the patches under it are ordinary
         // inbound data, so clear it before handing the list to the processor.
         list.error = None;
-        let applied = if list.patches.is_empty() && list.snapshot_ref.is_none() {
+        let applied = if list.patches.is_empty()
+            && list.snapshot_ref.is_none()
+            && list.snapshot.is_none()
+        {
             false
         } else {
             let (list, pre_downloaded) = self.pre_download_one_external_blobs(list).await;

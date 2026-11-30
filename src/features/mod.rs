@@ -58,7 +58,7 @@ pub use business::{
 };
 
 pub use chat_actions::{
-    AppStateError, ChatActions, ClearChatOptions, MediaDeletion, StarredMessages,
+    AppStateError, ChatActions, ClearChatOptions, LabelSendOutcome, MediaDeletion, StarredMessages,
     SyncActionMessageRange, message_range,
 };
 

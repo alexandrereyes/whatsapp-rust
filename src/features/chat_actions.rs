@@ -1026,6 +1026,19 @@ impl<'a> ChatActions<'a> {
     }
 }
 
+/// Evidence for one label transmission. No variant implies remote create-if-absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LabelSendOutcome {
+    /// The send_iq boundary was never entered.
+    NotSent,
+    /// A matching, understood collection response explicitly refused the patch.
+    Rejected,
+    /// Valid IQ result: matching success, or no collection verdict per protocol.
+    Accepted,
+    /// The transmission or its response may have been lost. Never release on this.
+    Uncertain,
+}
+
 impl Client {
     pub fn chat_actions(&self) -> ChatActions<'_> {
         ChatActions::new(self)
