@@ -1271,16 +1271,17 @@ impl AppStateProcessor {
         // worker stalls every message queued behind it. The recovery is taken by
         // value so the closure can consume it rather than deep-clone what it
         // needs.
-        let capture = journal.map(|journal| {
-            (
-                journal,
-                AppStateSourceV1::PeerRecoveryProto(
-                    waproto::codec::syncd_snapshot_recovery_to_vec(&recovery),
-                ),
-            )
-        });
         let owned_name = name.to_string();
-        let (mutations, macs) = crate::runtime::blocking(&*self.runtime, move || {
+        let name = expected_collection;
+        let (mutations, macs, capture) = crate::runtime::blocking(&*self.runtime, move || {
+            let capture = journal.map(|journal| {
+                (
+                    journal,
+                    AppStateSourceV1::PeerRecoveryProto(
+                        waproto::codec::syncd_snapshot_recovery_to_vec(&recovery),
+                    ),
+                )
+            });
             // One winner per index -- the last record for it -- which is the rule the
             // snapshot path already applies, for the reason it gives: the MAC store
             // keeps a single value per index, so a loser that was dispatched anyway
@@ -1433,7 +1434,7 @@ impl AppStateProcessor {
                     operation: wa::syncd_mutation::SyncdOperation::SET,
                 });
             }
-            Ok((mutations, macs))
+            Ok((mutations, macs, capture))
         })
         .await?;
 
@@ -2049,13 +2050,18 @@ impl AppStateProcessor {
         // snapshot moves into the closure (its 'static bound used to force a
         // multi-MB deep clone on bootstrap) and comes back via the return tuple
         // because the caller still reads pl.snapshot (get_missing_key_ids).
+        let capture = progress.journal.is_some();
         let result = crate::runtime::blocking(&*self.runtime, move || {
             preparation::prepare_snapshot(
                 snapshot,
                 &keys_map,
                 validate_macs,
                 &collection_name_owned,
-            )
+            ).map(|prepared| {
+                let (snapshot, state, result) = prepared.into_parts();
+                let source = if capture { waproto::codec::syncd_snapshot_to_vec(&snapshot) } else { Vec::new() };
+                (snapshot, state, result, source)
+            })
         })
         .await
         // Carried as itself rather than flattened to a string: a snapshot MAC
@@ -2064,7 +2070,7 @@ impl AppStateProcessor {
         // from a missing key or a bad decode by matching its variant.
         ?;
 
-        let (snapshot, snapshot_state, snapshot_result) = result.into_parts();
+        let (snapshot, snapshot_state, snapshot_result, source) = result;
         progress.state = snapshot_state;
         let mutations = if let Some(journal) = &mut progress.journal {
             self.persist_mutation_effects(&snapshot_result.mutations)
@@ -2076,9 +2082,7 @@ impl AppStateProcessor {
                     state: progress.state.clone(),
                     macs: snapshot_result.mutation_macs,
                     mutations: snapshot_result.mutations,
-                    source: AppStateSourceV1::SnapshotProto(waproto::codec::syncd_snapshot_to_vec(
-                        &snapshot,
-                    )),
+                    source: AppStateSourceV1::SnapshotProto(source),
                     complete: false,
                 },
             ))
@@ -2154,6 +2158,7 @@ impl AppStateProcessor {
         let coll = collection_name.to_string();
 
         // Offload CPU-intensive patch processing to a blocking thread
+        let capture = progress.journal.is_some();
         let processed = crate::runtime::blocking(&*self.runtime, move || {
             preparation::prepare_patch(
                 patch,
@@ -2164,9 +2169,17 @@ impl AppStateProcessor {
                 &coll,
                 false,
             )
+            .map(|prepared| {
+                let source = if capture {
+                    waproto::codec::syncd_patch_to_vec(prepared.patch())
+                } else {
+                    Vec::new()
+                };
+                (prepared, source)
+            })
         })
         .await;
-        let mut prepared = match processed {
+        let (mut prepared, source) = match processed {
             Ok(prepared) => prepared,
             Err(error) => return Err(AppStateSyncError::AppState(error).into()),
         };
@@ -2176,8 +2189,7 @@ impl AppStateProcessor {
         self.persist_mutation_effects(&prepared.result().mutations)
             .await?;
         if let Some(journal) = &mut progress.journal {
-            let source =
-                AppStateSourceV1::PatchProto(waproto::codec::syncd_patch_to_vec(prepared.patch()));
+            let source = AppStateSourceV1::PatchProto(source);
             let result = prepared.result_mut();
             let write = if genesis {
                 AppStateWriteV1::Replace {
