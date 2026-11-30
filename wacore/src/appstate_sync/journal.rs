@@ -19,6 +19,9 @@ impl Journal {
         full_sync: bool,
     ) -> Result<(HashState, Option<Box<Self>>)> {
         if store.app_state_capture_capability_v1() == AppStateCaptureCapabilityV1::Unsupported {
+            if store.journals_app_state_events() {
+                return Err(crate::store::error::StoreError::AppStateCaptureUnsupported);
+            }
             return Ok((store.get_version(name).await?.unwrap_or_default(), None));
         }
         let projector = if store.journals_app_state_events() {

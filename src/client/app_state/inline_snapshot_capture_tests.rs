@@ -2,15 +2,25 @@ use super::*;
 
 #[tokio::test]
 async fn conflict_absorbs_inline_only_snapshot_without_network_fallback() {
+    for journaled in [false, true] {
+        assert_conflict(journaled).await;
+    }
+}
+
+async fn assert_conflict(journaled: bool) {
     use wacore::appstate::patch_decode::{PatchList, WAPatchName};
     use wacore::appstate::{expand_app_state_keys, hash::HashState};
     use wacore::store::traits::AppStateSyncKey;
     use waproto::whatsapp as wa;
 
-    let (client, _transport) = crate::test_utils::create_iq_test_client_with_backend(Arc::new(
-        wacore::store::InMemoryBackend::with_app_state_journal(),
-    ))
-    .await;
+    let saved = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+    probe.backend = Arc::new(wacore::store::InMemoryBackend::with_app_state_journal());
+    if journaled {
+        probe.projected = Some(saved.clone());
+    }
+    let (client, _transport) =
+        crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
     let backend = client.persistence_manager.backend();
     let key_id = vec![3; 4];
     let key_data = vec![5; 32];
@@ -43,6 +53,21 @@ async fn conflict_absorbs_inline_only_snapshot_without_network_fallback() {
         &[2; 16],
         3,
     );
+    let old = client.push_name();
+    let (push, push_mac) = wacore::appstate::encode::encode_record(
+        wa::syncd_mutation::SyncdOperation::Set,
+        br#"["setting_pushName"]"#,
+        &waproto::proto!(wa::SyncActionValue {
+            push_name_setting: Some(waproto::proto!(wa::sync_action_value::PushNameSetting {
+                name: Some("new name".into())
+            }))
+            .into()
+        }),
+        &keys,
+        &key_id,
+        &[4; 16],
+        1,
+    );
     let mut state = HashState {
         version: 10,
         ..Default::default()
@@ -50,7 +75,7 @@ async fn conflict_absorbs_inline_only_snapshot_without_network_fallback() {
     wacore::appstate::WAPATCH_INTEGRITY.subtract_then_add_in_place(
         &mut state.hash,
         &[] as &[&[u8]],
-        &[mac],
+        &[mac, push_mac],
     );
     let list = PatchList {
         name: WAPatchName::RegularLow,
@@ -58,7 +83,7 @@ async fn conflict_absorbs_inline_only_snapshot_without_network_fallback() {
         patches: vec![],
         snapshot_ref: None,
         snapshot: Some(waproto::proto!(wa::SyncdSnapshot {
-            records: vec![mutation.record.unwrap()],
+            records: vec![mutation.record.unwrap(), push.record.unwrap()],
             version: buffa::MessageField::some(waproto::proto!(wa::SyncdVersion {
                 version: Some(10)
             })),
@@ -83,7 +108,16 @@ async fn conflict_absorbs_inline_only_snapshot_without_network_fallback() {
             .version,
         10
     );
+    let bus = events.events();
+    let captured = saved.lock().unwrap();
+    let (source, other) = if journaled {
+        (&captured[..], bus.as_slice())
+    } else {
+        (bus.as_slice(), &captured[..])
+    };
+    assert!(other.is_empty(), "a mutation must have one source");
     assert!(
-        matches!(events.events().as_slice(), [event] if matches!(event.as_ref(), Event::ArchiveUpdate(a) if a.jid.to_string() == "123@lid" && a.action.archived == Some(true)))
+        matches!(source,[a,b] if matches!(a.as_ref(),Event::ArchiveUpdate(e) if !e.from_full_sync && e.jid.to_string()=="123@lid" && e.action.archived==Some(true)) && matches!(b.as_ref(),Event::SelfPushNameUpdated(e) if e.old_name==old && e.new_name=="new name"))
     );
+    assert_eq!(client.push_name(), "new name", "protocol effect still runs");
 }

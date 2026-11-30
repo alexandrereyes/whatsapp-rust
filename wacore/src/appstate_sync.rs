@@ -1653,6 +1653,8 @@ impl AppStateProcessor {
             .await
     }
 
+    /// `full_sync` is the public provenance of the caller's sync, including
+    /// continuation pages; it cannot be recovered from the wire snapshot flag.
     pub async fn process_prepared_patch_list_with_provenance(
         &self,
         prepared: PreparedPatchList,
@@ -1732,6 +1734,7 @@ impl AppStateProcessor {
             .await
     }
 
+    /// Process a batched collection with the same provenance as its live events.
     pub async fn process_one_prepared_patch_list_with_provenance(
         &self,
         prepared: PreparedPatchList,
@@ -1795,6 +1798,7 @@ impl AppStateProcessor {
             .await
     }
 
+    /// Apply an inlined page with explicit public provenance for journal delivery.
     pub async fn process_patch_list_with_provenance(
         &self,
         mut pl: PatchList,

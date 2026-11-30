@@ -22,6 +22,7 @@ impl Drop for DropProbe {
 }
 
 pub(crate) struct ProbeBackend {
+    pub(crate) projected: Option<Arc<std::sync::Mutex<Vec<Arc<wacore::types::events::Event>>>>>,
     pub(crate) backend: Arc<dyn Backend>,
     _probe: DropProbe,
     pub(crate) gate: Option<async_channel::Receiver<()>>,
@@ -43,6 +44,7 @@ impl ProbeBackend {
         let dropped = Arc::new(AtomicBool::new(false));
         (
             Self {
+                projected: None,
                 backend: Arc::new(wacore::store::in_memory::InMemoryBackend::new()),
                 _probe: DropProbe {
                     dropped: dropped.clone(),

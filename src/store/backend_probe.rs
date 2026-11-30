@@ -117,7 +117,14 @@ macro_rules! forward_domains {
             }
         }
         impl AppSyncStore for $owner {
+            fn app_state_capture_capability_v1(&self)->AppStateCaptureCapabilityV1 {self.backend.app_state_capture_capability_v1()}
+            fn journals_app_state_events(&self)->bool {self.projected.is_some()}
+            fn commit_app_state_events_v1<'s,'c,'e,'async_trait>(&'s self,commit:&'c AppStateCommitV1,events:&'e [Option<Arc<wacore::types::events::Event>>])->BoxFuture<'async_trait,Result<AppStateCheckpointV1>> where 's:'async_trait,'c:'async_trait,'e:'async_trait,Self:'async_trait {
+                Box::pin(async move {let r=self.backend.commit_app_state_v1(commit).await?; self.projected.as_ref().unwrap().lock().unwrap().extend(events.iter().flatten().cloned());Ok(r)})
+            }
             forward_methods! {
+                fn app_state_checkpoint_v1<'s,'a>(this:&'s Self,name:&'a str)->Result<AppStateCheckpointV1>;
+                fn commit_app_state_v1<'s,'a>(this:&'s Self,commit:&'a AppStateCommitV1)->Result<AppStateCheckpointV1>;
                 fn get_sync_key<'s, 'a>(this: &'s Self, key_id: &'a [u8]) -> Result<Option<AppStateSyncKey>>;
                 fn set_sync_key<'s, 'a>(this: &'s Self, key_id: &'a [u8], key: AppStateSyncKey) -> Result<()>;
                 fn get_version<'s, 'a>(this: &'s Self, name: &'a str) -> Result<Option<HashState>>;
