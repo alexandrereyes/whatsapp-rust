@@ -108,6 +108,14 @@ pub async fn commit_app_state_checked_v1<S: super::traits::AppSyncStore + ?Sized
     store: &S,
     commit: &AppStateCommitV1,
 ) -> Result<AppStateCheckpointV1> {
+    checked(store, commit, None).await
+}
+
+pub(crate) async fn checked<S: super::traits::AppSyncStore + ?Sized>(
+    store: &S,
+    commit: &AppStateCommitV1,
+    events: Option<&[Option<std::sync::Arc<crate::types::events::Event>>]>,
+) -> Result<AppStateCheckpointV1> {
     if store.app_state_capture_capability_v1() != AppStateCaptureCapabilityV1::AtomicJournalV1 {
         return Err(StoreError::AppStateCaptureUnsupported);
     }
@@ -147,7 +155,10 @@ pub async fn commit_app_state_checked_v1<S: super::traits::AppSyncStore + ?Sized
     {
         return Err(StoreError::AppStateCaptureInvalidEnvelope);
     }
-    let receipt = store.commit_app_state_v1(commit).await?;
+    let receipt = match events {
+        Some(events) => store.commit_app_state_events_v1(commit, events).await?,
+        None => store.commit_app_state_v1(commit).await?,
+    };
     receipt.require_atomic_token()?;
     if receipt.token == commit.expected.token {
         return Err(StoreError::AppStateCaptureInvalidEnvelope);

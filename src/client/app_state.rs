@@ -284,6 +284,18 @@ struct AppStateClientPersistence {
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl AppStateMutationPersistence for AppStateClientPersistence {
+    fn journal_projector(
+        &self,
+        full_sync: bool,
+    ) -> wacore::store::error::Result<Box<dyn wacore::appstate_sync::JournalProjector>> {
+        let client = self.client.upgrade().ok_or_else(|| {
+            wacore::store::error::StoreError::InvalidConfig(
+                "client retired before journal projection".into(),
+            )
+        })?;
+        Ok(Box::new(publication::Projector::new(client, full_sync)))
+    }
+
     async fn persist_status_privacy(
         &self,
         action: &wa::sync_action_value::StatusPrivacyAction,
@@ -311,6 +323,8 @@ impl AppStateMutationPersistence for AppStateClientPersistence {
 }
 
 mod label_send;
+mod publication;
+use publication::{project_public_mutation, push_name_event};
 
 #[cfg(test)]
 mod inline_snapshot_capture_tests;
@@ -2434,7 +2448,11 @@ impl Client {
                     let name = pl.list().name;
                     (
                         name,
-                        Box::pin(proc.process_one_prepared_patch_list(pl, true)),
+                        Box::pin(proc.process_one_prepared_patch_list_with_provenance(
+                            pl,
+                            true,
+                            replaying_snapshot.contains(&name),
+                        )),
                     )
                 };
                 match processing.await {
@@ -2754,21 +2772,23 @@ impl Client {
                 return Err(AppStateSyncFailureKind::DecodeKeysMissing(name).into());
             }
 
-            let (mutations, new_state, list) =
-                match proc.process_prepared_patch_list(prepared, true).await {
-                    Ok(applied) => applied,
-                    Err(error) => {
-                        // The single-collection path fails the same way the batched
-                        // one does and deserves the same escalation; without it, a
-                        // collection would recover only when its failure happened to
-                        // arrive in a batch.
-                        let error = self
-                            .dispatch_committed_mutations_from_error(error, full_sync, full_sync)
-                            .await;
-                        self.escalate_to_snapshot_recovery(name, &error).await;
-                        return Err(error);
-                    }
-                };
+            let (mutations, new_state, list) = match proc
+                .process_prepared_patch_list_with_provenance(prepared, true, full_sync)
+                .await
+            {
+                Ok(applied) => applied,
+                Err(error) => {
+                    // The single-collection path fails the same way the batched
+                    // one does and deserves the same escalation; without it, a
+                    // collection would recover only when its failure happened to
+                    // arrive in a batch.
+                    let error = self
+                        .dispatch_committed_mutations_from_error(error, full_sync, full_sync)
+                        .await;
+                    self.escalate_to_snapshot_recovery(name, &error).await;
+                    return Err(error);
+                }
+            };
             let decode_elapsed = self
                 .runtime
                 .monotonic_time()
@@ -3388,7 +3408,10 @@ impl Client {
             let proc = self.get_app_state_processor();
             let prepared =
                 Box::pin(proc.prepare_metadata_validated_patch_list(list, &download)).await;
-            match proc.process_prepared_patch_list(prepared, true).await {
+            match proc
+                .process_prepared_patch_list_with_provenance(prepared, true, false)
+                .await
+            {
                 // The third element is the processor's own verdict, and it is
                 // not always agreement: a collection with an empty ltHash and a
                 // non-genesis first patch is refused here, with `Retry` set and
@@ -4592,7 +4615,6 @@ impl Client {
         ctx: Option<(WAPatchName, u64, usize, usize)>,
     ) -> AppStateDispatchOutcome {
         use crate::client::AppStateDispatchOutcome;
-        use wacore::types::events::Event;
 
         // Whether any per-mutation record can be emitted at all: without a
         // cursor there is no line to write, and without the level there is no
@@ -4706,136 +4728,24 @@ impl Client {
             return report("nct_salt", m, outcome, effect_detail);
         }
 
-        // Delegate chat-related mutations (mute, pin, archive, star, contact, etc.).
-        // Runs before the Set-only gate below because contact deletion arrives as
-        // a `Remove`; the handler claims nothing else on that operation.
-        // Event provenance, never the logging mode: what the event claims
-        // about `from_full_sync` must not change because the replay was
-        // logged at TRACE volume.
-        let chat_outcome = crate::features::chat_actions::dispatch_chat_mutation_outcome_with_clock(
-            || self.runtime.wall_time_utc(),
-            &self.core.event_bus,
-            m,
-            event_full_sync,
-        );
-        if chat_outcome != AppStateDispatchOutcome::Unclaimed {
-            return report("chat_actions", m, chat_outcome, effect_detail);
+        let journaled = self
+            .persistence_manager
+            .backend()
+            .journals_app_state_events();
+        if !journaled {
+            let (handler, outcome) = project_public_mutation(
+                &self.core.event_bus,
+                m,
+                event_full_sync,
+                || self.runtime.wall_time_utc(),
+                |jid| self.is_own_jid(jid),
+            );
+            if outcome != AppStateDispatchOutcome::Unclaimed {
+                return report(handler, m, outcome, effect_detail);
+            }
         }
-
-        // Labels have their own index shape. Sublist deletion is a Remove,
-        // so this handler must also run before the Set-only gate.
-        let outcome = crate::features::labels::dispatch_label_mutation_outcome_with_clock(
-            || self.runtime.wall_time_utc(),
-            &self.core.event_bus,
-            m,
-            event_full_sync,
-        );
-        if outcome != AppStateDispatchOutcome::Unclaimed {
-            return report("labels", m, outcome, effect_detail);
-        }
-
-        // All remaining mutations only care about Set operations
         if m.operation != wa::syncd_mutation::SyncdOperation::Set {
             return report("none", m, AppStateDispatchOutcome::Unclaimed, effect_detail);
-        }
-
-        if m.index[0] == wacore::appstate::schemas::PN_FOR_LID_CHAT.name {
-            // The processor's mutation hook already made these pairs durable
-            // before committing the cursor. Dispatch only reports their effect.
-            let outcome = if wacore::appstate_sync::pn_for_lid_chat_pair(m).is_some() {
-                AppStateDispatchOutcome::Event("LidPnMappingStored")
-            } else {
-                AppStateDispatchOutcome::Malformed("LidPnMappingStored")
-            };
-            return report("pn_for_lid_chat", m, outcome, effect_detail);
-        }
-
-        // WA Web's WAWebStatusPrivacySettingSync (whatspec .wa-cache,
-        // 1N0AcCuvvZU.js, build 2.3000.1044770897) applies only a single
-        // Set with a present mode. Keep the full action rather than guessing
-        // an audience from the three legacy status_setting wire values.
-        if m.index.len() == 1 && m.index[0] == wacore::appstate::schemas::STATUS_PRIVACY.name {
-            let outcome = if wacore::appstate_sync::status_privacy_action(m).is_some() {
-                let action_timestamp = m
-                    .action_value
-                    .as_ref()
-                    .and_then(|v| v.timestamp)
-                    .and_then(wacore::time::Timestamp::from_millis);
-                let action = m
-                    .action_value
-                    .as_mut()
-                    .and_then(|v| v.status_privacy.take())
-                    .expect("validated status privacy action");
-                self.core.event_bus.dispatch(Event::StatusPrivacyUpdate(
-                    wacore::types::events::StatusPrivacyUpdate::builder()
-                        .timestamp(action_timestamp.unwrap_or_else(|| {
-                            wacore::time::from_millis(self.runtime.wall_time_millis())
-                                .unwrap_or_else(|| self.runtime.wall_time_utc())
-                        }))
-                        .maybe_action_timestamp(action_timestamp)
-                        .action(Box::new(action))
-                        .from_full_sync(event_full_sync)
-                        .build(),
-                ));
-                AppStateDispatchOutcome::Event("StatusPrivacyUpdate")
-            } else {
-                AppStateDispatchOutcome::Malformed("StatusPrivacyUpdate")
-            };
-            return report("status_privacy", m, outcome, effect_detail);
-        }
-
-        // A call's direction is its creator compared against this account; the
-        // predicate is only consulted once the mutation is known to be a call
-        // log, so the other mutation kinds do not pay for the snapshot.
-        let outcome = crate::features::call_log::dispatch_call_log_mutation_outcome_with_clock(
-            || self.runtime.wall_time_utc(),
-            &self.core.event_bus,
-            m,
-            event_full_sync,
-            |jid| self.is_own_jid(jid),
-        );
-        if outcome != AppStateDispatchOutcome::Unclaimed {
-            return report("call_log", m, outcome, effect_detail);
-        }
-
-        // Quick replies and account-level syncd settings key on their own index
-        // shapes (an opaque id, or no argument at all).
-        let outcome =
-            crate::features::quick_replies::dispatch_quick_reply_mutation_outcome_with_clock(
-                || self.runtime.wall_time_utc(),
-                &self.core.event_bus,
-                m,
-                event_full_sync,
-            );
-        if outcome != AppStateDispatchOutcome::Unclaimed {
-            return report("quick_replies", m, outcome, effect_detail);
-        }
-        let outcome = crate::features::stickers::dispatch_sticker_mutation_outcome_with_clock(
-            || self.runtime.wall_time_utc(),
-            &self.core.event_bus,
-            m,
-            event_full_sync,
-        );
-        if outcome != AppStateDispatchOutcome::Unclaimed {
-            return report("stickers", m, outcome, effect_detail);
-        }
-        let outcome = crate::features::favorites::dispatch_favorites_mutation_outcome_with_clock(
-            || self.runtime.wall_time_utc(),
-            &self.core.event_bus,
-            m,
-            event_full_sync,
-        );
-        if outcome != AppStateDispatchOutcome::Unclaimed {
-            return report("favorites", m, outcome, effect_detail);
-        }
-        let outcome =
-            crate::features::app_state_settings::dispatch_app_state_setting_mutation_outcome_with_clock(||self.runtime.wall_time_utc(),
-                &self.core.event_bus,
-                m,
-                event_full_sync,
-            );
-        if outcome != AppStateDispatchOutcome::Unclaimed {
-            return report("app_state_settings", m, outcome, effect_detail);
         }
 
         // Handle client-internal mutations that need persistence/presence access.
@@ -4858,13 +4768,9 @@ impl Client {
                             .process_command(DeviceCommand::SetPushName(new_name.clone())),
                     )
                     .await;
-                    bus.dispatch(Event::SelfPushNameUpdated(
-                        crate::types::events::SelfPushNameUpdated::builder()
-                            .from_server(true)
-                            .old_name(old.clone())
-                            .new_name(new_name.clone())
-                            .build(),
-                    ));
+                    if !journaled {
+                        bus.dispatch(push_name_event(&old, &new_name));
+                    }
 
                     // WhatsApp Web sends presence immediately when receiving pushname
                     if old.is_empty() && !new_name.is_empty() {

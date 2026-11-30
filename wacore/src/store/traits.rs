@@ -966,6 +966,20 @@ pub trait AppSyncStore: Send + Sync {
     ) -> Result<AppStateCheckpointV1> {
         Err(crate::store::error::StoreError::AppStateCaptureUnsupported)
     }
+    /// Opt in only when the immutable host events and the protocol commit share one transaction.
+    /// These app-state events then belong to the host's journal reader, not to the live bus.
+    fn journals_app_state_events(&self) -> bool {
+        false
+    }
+
+    async fn commit_app_state_events_v1(
+        &self,
+        _commit: &AppStateCommitV1,
+        _events: &[Option<Arc<crate::types::events::Event>>],
+    ) -> Result<AppStateCheckpointV1> {
+        Err(crate::store::error::StoreError::AppStateCaptureUnsupported)
+    }
+
     /// Get an app state sync key by ID.
     async fn get_sync_key(&self, key_id: &[u8]) -> Result<Option<AppStateSyncKey>>;
 

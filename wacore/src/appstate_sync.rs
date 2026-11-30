@@ -115,6 +115,11 @@ fn committed_mutations_error(
     }
 }
 
+/// Page-local public event projection. Never publish to the live bus or perform protocol I/O here.
+pub trait JournalProjector: crate::sync_marker::MaybeSendSync {
+    fn project(&mut self, mutation: &Mutation) -> Option<Arc<crate::types::events::Event>>;
+}
+
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 /// Persists mutation-derived state that must not lag its app-state cursor.
@@ -123,6 +128,13 @@ fn committed_mutations_error(
 /// snapshot, or snapshot recovery. A hook error leaves that cursor unchanged
 /// so the mutation can be replayed.
 pub trait AppStateMutationPersistence: crate::sync_marker::MaybeSendSync {
+    fn journal_projector(
+        &self,
+        _full_sync: bool,
+    ) -> crate::store::error::Result<Box<dyn JournalProjector>> {
+        Err(crate::store::error::StoreError::AppStateCaptureUnsupported)
+    }
+
     /// Persist the complete status privacy action, including unknown modes.
     async fn persist_status_privacy(
         &self,
@@ -1226,7 +1238,13 @@ impl AppStateProcessor {
         // also the whole guard against regression: the caller applies a reply
         // from the primary whether or not anything still remembers asking for
         // it, so a burst of late answers is settled here, one version at a time.
-        let (held, journal) = Journal::open(&*self.backend, name).await?;
+        let (held, journal) = Journal::open(
+            &*self.backend,
+            name,
+            self.mutation_persistence.as_deref(),
+            true,
+        )
+        .await?;
         let held = held.version;
         if snapshot_is_stale(held, version) {
             return Ok(RecoveryOutcome::Stale {
@@ -1630,6 +1648,17 @@ impl AppStateProcessor {
         prepared: PreparedPatchList,
         validate_macs: bool,
     ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
+        let full_sync = prepared.list().snapshot.is_some();
+        self.process_prepared_patch_list_with_provenance(prepared, validate_macs, full_sync)
+            .await
+    }
+
+    pub async fn process_prepared_patch_list_with_provenance(
+        &self,
+        prepared: PreparedPatchList,
+        validate_macs: bool,
+        full_sync: bool,
+    ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
         let PreparedPatchList { list, error } = prepared;
         if let Some(error) = error {
             return Err(error.into());
@@ -1642,7 +1671,7 @@ impl AppStateProcessor {
                 .unwrap_or_default();
             return Ok((Vec::new(), state, list));
         }
-        Box::pin(self.process_patch_list(list, validate_macs)).await
+        Box::pin(self.process_patch_list_with_provenance(list, validate_macs, full_sync)).await
     }
 
     /// Process already-parsed patch lists and download any external blobs.
@@ -1698,6 +1727,17 @@ impl AppStateProcessor {
         prepared: PreparedPatchList,
         validate_macs: bool,
     ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
+        let full_sync = prepared.list().snapshot.is_some();
+        self.process_one_prepared_patch_list_with_provenance(prepared, validate_macs, full_sync)
+            .await
+    }
+
+    pub async fn process_one_prepared_patch_list_with_provenance(
+        &self,
+        prepared: PreparedPatchList,
+        validate_macs: bool,
+        full_sync: bool,
+    ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
         let PreparedPatchList {
             list: mut pl,
             error,
@@ -1736,7 +1776,7 @@ impl AppStateProcessor {
             return Ok((Vec::new(), state, pl));
         }
 
-        Box::pin(self.process_patch_list(pl, validate_macs)).await
+        Box::pin(self.process_patch_list_with_provenance(pl, validate_macs, full_sync)).await
     }
 
     /// Process one patch list whose external blobs have already been inlined.
@@ -1747,13 +1787,30 @@ impl AppStateProcessor {
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.appstate.process_list", level = "debug", skip_all, fields(name = ?pl.name), err(Debug)))]
     pub async fn process_patch_list(
         &self,
+        pl: PatchList,
+        validate_macs: bool,
+    ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
+        let full_sync = pl.snapshot.is_some();
+        self.process_patch_list_with_provenance(pl, validate_macs, full_sync)
+            .await
+    }
+
+    pub async fn process_patch_list_with_provenance(
+        &self,
         mut pl: PatchList,
         validate_macs: bool,
+        full_sync: bool,
     ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
         // Arc so each blocking closure's handoff is a refcount bump, not a map copy.
         let keys_map = Arc::new(self.prefetch_keys(&pl).await?);
 
-        let (state, journal) = Journal::open(&*self.backend, pl.name.as_str()).await?;
+        let (state, journal) = Journal::open(
+            &*self.backend,
+            pl.name.as_str(),
+            self.mutation_persistence.as_deref(),
+            full_sync,
+        )
+        .await?;
         if journal.is_some() {
             if pl.error.is_some() {
                 return Ok((Vec::new(), state, pl));
