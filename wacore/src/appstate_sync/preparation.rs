@@ -26,6 +26,13 @@ pub struct PreparedPatch {
 }
 
 impl PreparedPatch {
+    pub(super) fn patch(&self) -> &wa::SyncdPatch {
+        &self.patch
+    }
+
+    pub(super) fn result_mut(&mut self) -> &mut PatchProcessingResult {
+        &mut self.result
+    }
     pub fn mark_bootstrapped(&mut self) {
         self.result.state.bootstrapped = true;
     }

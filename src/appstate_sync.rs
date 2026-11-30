@@ -27,10 +27,94 @@ mod tests {
     };
     use waproto::whatsapp as wa;
 
+    include!("appstate_capture_tests.rs");
+
+    #[cfg(all(feature = "sqlite-storage", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn sqlite_reopens_the_cursor_and_macs_and_applies_the_next_patch() {
+        use crate::store::SqliteStore;
+        use wacore::appstate::encode::encode_record;
+
+        let dir = std::env::temp_dir().join(format!("app-state-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let dir = scopeguard::guard(dir, |dir| {
+            let _ = std::fs::remove_dir_all(dir);
+        });
+        let path = dir.join("session.db");
+        let keys = expand_app_state_keys(&[3; 32]);
+        let mut previous: Option<([u8; 128], Vec<u8>, Vec<u8>)> = None;
+        for version in 1..=2 {
+            // Each pass opens a fresh pool and processor; the second has no key cache.
+            let store = Arc::new(SqliteStore::open(path.to_str().unwrap()).await.unwrap());
+            if let Some((hash, index, mac)) = previous.take() {
+                let held = store.get_version("regular").await.unwrap().unwrap();
+                assert_eq!(
+                    (held.version, held.hash, held.bootstrapped),
+                    (1, hash, true)
+                );
+                assert_eq!(
+                    store.get_mutation_mac("regular", &index).await.unwrap(),
+                    Some(mac)
+                );
+            } else {
+                store
+                    .set_sync_key(
+                        b"key",
+                        AppStateSyncKey {
+                            key_data: vec![3; 32],
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            let processor =
+                AppStateProcessor::new(store.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
+            let (mutation, mac) = encode_record(
+                wa::syncd_mutation::SyncdOperation::Set,
+                br#"["pin_v1","123@lid"]"#,
+                &waproto::proto!(wa::SyncActionValue {
+                    timestamp: Some(version)
+                }),
+                &keys,
+                b"key",
+                &[version as u8; 16],
+                1,
+            );
+            let index = mutation.record.index.blob.clone().unwrap();
+            let (wire, base) = processor
+                .build_patch("regular", vec![mutation])
+                .await
+                .unwrap();
+            assert_eq!(base + 1, version as u64);
+            let mut patch = waproto::codec::syncd_patch_decode(&wire).unwrap();
+            patch.version = buffa::MessageField::some(waproto::proto!(wa::SyncdVersion {
+                version: Some(base + 1)
+            }));
+            let (mutations, state, _) = processor
+                .process_patch_list(
+                    PatchList {
+                        patches: vec![patch],
+                        ..tip_answer(WAPatchName::Regular)
+                    },
+                    true,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                mutations[0].action_value.as_ref().unwrap().timestamp,
+                Some(version)
+            );
+            assert_eq!(state.version, version as u64);
+            previous = Some((state.hash, index, mac.to_vec()));
+        }
+    }
+
     type MockMacMap = Arc<Mutex<HashMap<(String, Vec<u8>), Vec<u8>>>>;
 
     #[derive(Default, Clone)]
     struct MockBackend {
+        atomic: Option<Arc<Mutex<atomic_capture_tests::AtomicState>>>,
         token_store: Arc<wacore::store::InMemoryBackend>,
         versions: Arc<Mutex<HashMap<String, HashState>>>,
         macs: MockMacMap,
@@ -126,6 +210,28 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
     #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
     impl AppSyncStore for MockBackend {
+        fn app_state_capture_capability_v1(
+            &self,
+        ) -> wacore::store::traits::AppStateCaptureCapabilityV1 {
+            use wacore::store::traits::AppStateCaptureCapabilityV1::*;
+            if self.atomic.is_some() {
+                AtomicJournalV1
+            } else {
+                Unsupported
+            }
+        }
+        async fn app_state_checkpoint_v1(
+            &self,
+            name: &str,
+        ) -> StoreResult<wacore::store::traits::AppStateCheckpointV1> {
+            Ok(self.atomic.as_ref().unwrap().lock().await.checkpoint(name))
+        }
+        async fn commit_app_state_v1(
+            &self,
+            commit: &wacore::store::traits::AppStateCommitV1,
+        ) -> StoreResult<wacore::store::traits::AppStateCheckpointV1> {
+            self.atomic.as_ref().unwrap().lock().await.commit(commit)
+        }
         async fn get_sync_key(&self, key_id: &[u8]) -> StoreResult<Option<AppStateSyncKey>> {
             self.sync_key_calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -137,6 +243,9 @@ mod tests {
             Ok(())
         }
         async fn get_version(&self, name: &str) -> StoreResult<Option<HashState>> {
+            if let Some(db) = &self.atomic {
+                return Ok(db.lock().await.versions.get(name).cloned());
+            }
             Ok(self.versions.lock().await.get(name).cloned())
         }
         async fn delete_version(&self, name: &str) -> StoreResult<()> {
@@ -184,6 +293,17 @@ mod tests {
         ) -> StoreResult<HashMap<[u8; 32], Vec<u8>>> {
             self.batch_mac_calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(db) = &self.atomic {
+                let db = db.lock().await;
+                return Ok(index_macs
+                    .iter()
+                    .filter_map(|k| {
+                        db.macs
+                            .get(&(name.into(), k.to_vec()))
+                            .map(|v| (*k, v.clone()))
+                    })
+                    .collect());
+            }
             let macs = self.macs.lock().await;
             Ok(index_macs
                 .iter()

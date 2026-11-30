@@ -1,4 +1,7 @@
+mod journal;
 pub mod preparation;
+use crate::store::traits::{AppStateReplaceReasonV1, AppStateSourceV1, AppStateWriteV1};
+use journal::Journal;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -427,6 +430,7 @@ const MAC_DEDUP_SCAN_LIMIT: usize = 64;
 // Only one owner holds the collection state across snapshot and patch phases.
 // Their futures borrow this small state instead of embedding each other's locals.
 struct PatchListProgress {
+    journal: Option<Box<Journal>>,
     state: HashState,
     committed_state: HashState,
     new_mutations: Vec<Mutation>,
@@ -1222,12 +1226,8 @@ impl AppStateProcessor {
         // also the whole guard against regression: the caller applies a reply
         // from the primary whether or not anything still remembers asking for
         // it, so a burst of late answers is settled here, one version at a time.
-        let held = self
-            .backend
-            .get_version(name)
-            .await?
-            .map(|state| state.version)
-            .unwrap_or(0);
+        let (held, journal) = Journal::open(&*self.backend, name).await?;
+        let held = held.version;
         if snapshot_is_stale(held, version) {
             return Ok(RecoveryOutcome::Stale {
                 held,
@@ -1271,6 +1271,14 @@ impl AppStateProcessor {
         // worker stalls every message queued behind it. The recovery is taken by
         // value so the closure can consume it rather than deep-clone what it
         // needs.
+        let capture = journal.map(|journal| {
+            (
+                journal,
+                AppStateSourceV1::PeerRecoveryProto(
+                    waproto::codec::syncd_snapshot_recovery_to_vec(&recovery),
+                ),
+            )
+        });
         let owned_name = name.to_string();
         let (mutations, macs) = crate::runtime::blocking(&*self.runtime, move || {
             // One winner per index -- the last record for it -- which is the rule the
@@ -1436,30 +1444,35 @@ impl AppStateProcessor {
             return Ok(RecoveryOutcome::Retired);
         }
 
-        // Same order the snapshot path commits in, and for the same reason: the
-        // version goes last, so a store error part-way leaves a collection that
-        // will be recovered again rather than one whose version says it is
-        // current over MACs that are gone.
-        self.backend.clear_mutation_macs(name).await?;
-        if !macs.is_empty() {
-            self.backend.put_mutation_macs(name, version, &macs).await?;
-        }
-        self.persist_mutation_effects(&mutations).await?;
-        self.backend
-            .set_version(
-                name,
-                HashState {
-                    version,
-                    hash,
-                    bootstrapped: true,
-                    // The snapshot that could not be validated is the reason we
-                    // are here; the collection the primary just handed over is
-                    // not in that state.
-                    mac_mismatch_fatal: false,
-                    ..Default::default()
+        let state = HashState {
+            version,
+            hash,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let mutations = if let Some((mut journal, source)) = capture {
+            self.persist_mutation_effects(&mutations).await?;
+            Box::pin(journal.commit(
+                &*self.backend,
+                AppStateWriteV1::Replace {
+                    reason: AppStateReplaceReasonV1::PeerRecovery,
+                    state,
+                    macs,
+                    mutations,
+                    source,
+                    complete: true,
                 },
-            )
-            .await?;
+            ))
+            .await?
+        } else {
+            self.backend.clear_mutation_macs(name).await?;
+            if !macs.is_empty() {
+                self.backend.put_mutation_macs(name, version, &macs).await?;
+            }
+            self.persist_mutation_effects(&mutations).await?;
+            self.backend.set_version(name, state).await?;
+            mutations
+        };
 
         Ok(RecoveryOutcome::Applied(mutations))
     }
@@ -1739,12 +1752,17 @@ impl AppStateProcessor {
         // Arc so each blocking closure's handoff is a refcount bump, not a map copy.
         let keys_map = Arc::new(self.prefetch_keys(&pl).await?);
 
-        let state = self
-            .backend
-            .get_version(pl.name.as_str())
-            .await?
-            .unwrap_or_default();
+        let (state, journal) = Journal::open(&*self.backend, pl.name.as_str()).await?;
+        if journal.is_some() {
+            if pl.error.is_some() {
+                return Ok((Vec::new(), state, pl));
+            }
+            if pl.snapshot_ref.is_some() && pl.snapshot.is_none() {
+                return Err(AppStateSyncError::ExternalBlobNotResolved.into());
+            }
+        }
         let mut progress = Box::new(PatchListProgress {
+            journal,
             committed_state: state.clone(),
             state,
             new_mutations: Vec::new(),
@@ -1814,7 +1832,9 @@ impl AppStateProcessor {
             // to stale index->value entries (REMOVE/overwrite lookups would subtract
             // MACs that aren't part of this fresh baseline). The snapshot branch above
             // already clears for the snapshot path.
-            if let Err(error) = self.backend.clear_mutation_macs(collection_name).await {
+            if let Some(journal) = &mut progress.journal {
+                journal.genesis = !snapshot_fresh;
+            } else if let Err(error) = self.backend.clear_mutation_macs(collection_name).await {
                 return Err(committed_mutations_error(
                     error.into(),
                     progress.new_mutations,
@@ -1851,7 +1871,19 @@ impl AppStateProcessor {
         pl.patches = processed_patches;
 
         // Handle case where we only have a snapshot and no patches
-        if pl.patches.is_empty() && pl.snapshot.is_some() {
+        if let Some(journal) = &mut progress.journal {
+            if let Err(error) =
+                Box::pin(journal.finish(&*self.backend, &mut progress.state, !pl.has_more_patches))
+                    .await
+            {
+                return Err(committed_mutations_error(
+                    error.into(),
+                    progress.new_mutations,
+                    &progress.committed_state,
+                    collection,
+                ));
+            }
+        } else if pl.patches.is_empty() && pl.snapshot.is_some() {
             progress.state.bootstrapped |= !pl.has_more_patches;
             if let Err(error) = self
                 .backend
@@ -2033,39 +2065,58 @@ impl AppStateProcessor {
         ?;
 
         let (snapshot, snapshot_state, snapshot_result) = result.into_parts();
-        pl.snapshot = Some(snapshot);
         progress.state = snapshot_state;
-
-        // A snapshot is a fresh baseline, so wipe the collection's prior mutation
-        // MACs first, even when the snapshot has none. Leftover
-        // index->value entries would corrupt the next patch's ltHash.
-        //
-        // Commit the version LAST. If clear/put fails on a transient store error,
-        // an already-advanced version would make the retry treat this same snapshot
-        // as stale (snapshot_is_stale) and skip it, stranding the old MACs forever.
-        self.backend.clear_mutation_macs(collection_name).await?;
-        if !snapshot_result.mutation_macs.is_empty() {
-            self.backend
-                .put_mutation_macs(
-                    collection_name,
-                    progress.state.version,
-                    &snapshot_result.mutation_macs,
-                )
+        let mutations = if let Some(journal) = &mut progress.journal {
+            self.persist_mutation_effects(&snapshot_result.mutations)
                 .await?;
-        }
-        progress.state.bootstrapped |= !pl.has_more_patches;
-        self.persist_mutation_effects(&snapshot_result.mutations)
-            .await?;
-        self.backend
-            .set_version(collection_name, progress.state.clone())
-            .await?;
+            Box::pin(journal.commit(
+                &*self.backend,
+                AppStateWriteV1::Replace {
+                    reason: AppStateReplaceReasonV1::Snapshot,
+                    state: progress.state.clone(),
+                    macs: snapshot_result.mutation_macs,
+                    mutations: snapshot_result.mutations,
+                    source: AppStateSourceV1::SnapshotProto(waproto::codec::syncd_snapshot_to_vec(
+                        &snapshot,
+                    )),
+                    complete: false,
+                },
+            ))
+            .await?
+        } else {
+            // A snapshot is a fresh baseline, so wipe the collection's prior mutation
+            // MACs first, even when the snapshot has none. Leftover
+            // index->value entries would corrupt the next patch's ltHash.
+            //
+            // Commit the version LAST. If clear/put fails on a transient store error,
+            // an already-advanced version would make the retry treat this same snapshot
+            // as stale (snapshot_is_stale) and skip it, stranding the old MACs forever.
+            self.backend.clear_mutation_macs(collection_name).await?;
+            if !snapshot_result.mutation_macs.is_empty() {
+                self.backend
+                    .put_mutation_macs(
+                        collection_name,
+                        progress.state.version,
+                        &snapshot_result.mutation_macs,
+                    )
+                    .await?;
+            }
+            progress.state.bootstrapped |= !pl.has_more_patches;
+            self.persist_mutation_effects(&snapshot_result.mutations)
+                .await?;
+            self.backend
+                .set_version(collection_name, progress.state.clone())
+                .await?;
+            snapshot_result.mutations
+        };
+        pl.snapshot = Some(snapshot);
         // Snapshot owns the whole collection: move its Vec into the empty
         // accumulator rather than extend, which would allocate + copy a second
         // collection-sized buffer at the memory peak. is_empty falls back to extend.
         if progress.new_mutations.is_empty() {
-            progress.new_mutations = snapshot_result.mutations;
+            progress.new_mutations = mutations;
         } else {
-            progress.new_mutations.extend(snapshot_result.mutations);
+            progress.new_mutations.extend(mutations);
         }
         progress.committed_state = progress.state.clone();
         Ok(())
@@ -2084,16 +2135,21 @@ impl AppStateProcessor {
 
         // Fetch previous value MACs in one backend round-trip instead of a
         // spawn_blocking + query per mutation (N+1).
-        let db_prev: HashMap<IndexMac, Vec<u8>> = match self
-            .backend
-            .get_mutation_macs(collection_name, &need_db_lookup)
-            .await
-        {
-            Ok(previous) => previous,
-            Err(error) => return Err(error.into()),
+        let genesis = progress.journal.as_ref().is_some_and(|j| j.genesis);
+        let db_prev = if genesis {
+            HashMap::new()
+        } else {
+            self.backend
+                .get_mutation_macs(collection_name, &need_db_lookup)
+                .await?
         };
 
-        let state_clone = progress.state.clone();
+        let mut state_clone = progress.state.clone();
+        if genesis {
+            // A formerly empty, certified collection is still a fresh baseline
+            // at v1. Only this page's terminal marker can certify it again.
+            state_clone.bootstrapped = false;
+        }
         let keys = keys_map;
         let coll = collection_name.to_string();
 
@@ -2114,19 +2170,45 @@ impl AppStateProcessor {
             Ok(prepared) => prepared,
             Err(error) => return Err(AppStateSyncError::AppState(error).into()),
         };
-        if final_page {
+        if final_page && progress.journal.is_none() {
             prepared.mark_bootstrapped();
         }
         self.persist_mutation_effects(&prepared.result().mutations)
             .await?;
-        self.backend
-            .commit_patch(
-                collection_name,
-                prepared.result().state.clone(),
-                &prepared.result().removed_index_macs,
-                &prepared.result().added_macs,
-            )
-            .await?;
+        if let Some(journal) = &mut progress.journal {
+            let source =
+                AppStateSourceV1::PatchProto(waproto::codec::syncd_patch_to_vec(prepared.patch()));
+            let result = prepared.result_mut();
+            let write = if genesis {
+                AppStateWriteV1::Replace {
+                    reason: AppStateReplaceReasonV1::Genesis,
+                    state: result.state.clone(),
+                    macs: std::mem::take(&mut result.added_macs),
+                    mutations: std::mem::take(&mut result.mutations),
+                    source,
+                    complete: false,
+                }
+            } else {
+                AppStateWriteV1::Patch {
+                    state: result.state.clone(),
+                    removed_index_macs: std::mem::take(&mut result.removed_index_macs),
+                    added: std::mem::take(&mut result.added_macs),
+                    mutations: std::mem::take(&mut result.mutations),
+                    source,
+                }
+            };
+            result.mutations = Box::pin(journal.commit(&*self.backend, write)).await?;
+            journal.genesis = false;
+        } else {
+            self.backend
+                .commit_patch(
+                    collection_name,
+                    prepared.result().state.clone(),
+                    &prepared.result().removed_index_macs,
+                    &prepared.result().added_macs,
+                )
+                .await?;
+        }
         Ok(preparation::publish_patch(
             prepared,
             &mut progress.state,
@@ -2497,6 +2579,7 @@ mod future_layout_tests {
         };
         let keys = Arc::new(HashMap::new());
         let mut progress = PatchListProgress {
+            journal: None,
             state: HashState::default(),
             committed_state: HashState::default(),
             new_mutations: Vec::new(),
