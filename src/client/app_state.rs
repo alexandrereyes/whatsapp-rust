@@ -1892,15 +1892,14 @@ impl Client {
                 return Ok(StandDown::Declined(lost));
             }
             // Also reset an absent cursor: concurrent writers must observe a new token.
-            Box::pin(commit_app_state_checked_v1(
-                backend,
-                &AppStateCommitV1 {
-                    collection: name.as_str().into(),
-                    expected,
-                    write: AppStateWriteV1::Reset,
-                },
-            ))
-            .await?;
+            // Keep the large envelope out of the batched sync frame, including
+            // on SQLite where this branch never runs.
+            let reset = Box::new(AppStateCommitV1 {
+                collection: name.as_str().into(),
+                expected,
+                write: AppStateWriteV1::Reset,
+            });
+            commit_app_state_checked_v1(backend, &reset).await?;
             return Ok(StandDown::Done);
         }
         let Some(state) = backend.get_version(name.as_str()).await? else {
