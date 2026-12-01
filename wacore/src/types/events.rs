@@ -322,6 +322,7 @@ pub enum EventKind {
     CallLogHistory,
     UnarchiveChatsSettingUpdate,
     LabelSublistUpdate,
+    AppStateRecovery,
     // Append new kinds here. The list and capacity guard are generated/derived.
 }
 }
@@ -1307,6 +1308,10 @@ pub enum Event {
 
     /// A chat's sublist entry was upserted or removed (`label_sublist`).
     LabelSublistUpdate(LabelSublistUpdate),
+
+    /// What became of a collection the primary device sent back after a peer
+    /// snapshot recovery (`COMPANION_SYNCD_SNAPSHOT_FATAL_RECOVERY`).
+    AppStateRecovery(AppStateRecovery),
 }
 
 /// Payload for [`Event::PairPasskeyRequest`].
@@ -1428,6 +1433,7 @@ impl Event {
             Event::CallLogHistory(_) => EventKind::CallLogHistory,
             Event::UnarchiveChatsSettingUpdate(_) => EventKind::UnarchiveChatsSettingUpdate,
             Event::LabelSublistUpdate(_) => EventKind::LabelSublistUpdate,
+            Event::AppStateRecovery(_) => EventKind::AppStateRecovery,
             Event::ClientExpirationChanged(_) => EventKind::ClientExpirationChanged,
             Event::OfflineSyncInterrupted(_) => EventKind::OfflineSyncInterrupted,
             Event::LockChatUpdate(_) => EventKind::LockChatUpdate,
@@ -2933,6 +2939,65 @@ pub struct LabelSublistUpdate {
     pub from_full_sync: bool,
 }
 
+/// What became of a collection the primary device sent back, once its answer to
+/// a peer snapshot recovery was handled.
+///
+/// Dispatched once per answer this side handled, after an applied collection's
+/// mutations were dispatched. A recovery that was never answered dispatches
+/// nothing: the primary may be off, and the SDK keeps no reply timeout.
+#[derive(Debug, Clone, Serialize, bon::Builder)]
+#[non_exhaustive]
+pub struct AppStateRecovery {
+    /// The collection the answer is about.
+    #[builder(into)]
+    pub collection: String,
+    /// The message id the recovery was asked with. `None` for an answer that
+    /// matches no ask outstanding in this process (late, from an ask made by an
+    /// earlier process, or replaced by a newer ask).
+    pub request_id: Option<String>,
+    pub outcome: AppStateRecoveryOutcome,
+}
+
+/// The result carried by [`AppStateRecovery`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub enum AppStateRecoveryOutcome {
+    /// The collection was replaced by the primary's; `mutations` records were
+    /// dispatched and the collection is now at `version`.
+    Applied { mutations: usize, version: u64 },
+    /// The primary offered a version no newer than the one held, so nothing changed.
+    Stale { held: u64, offered: u64 },
+    /// The answer could not be applied; the collection stays where it was.
+    Failed(AppStateRecoveryFailure),
+}
+
+/// Why an answered recovery was not applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub enum AppStateRecoveryFailure {
+    /// More records than the account allows a recovery to carry
+    /// (`snapshot_recovery_max_mutations_count_allowed`, 2000 when the server
+    /// sends no value).
+    TooManyRecords { records: usize, limit: i64 },
+    /// The payload is larger, on the wire, than this side accepts.
+    TooLarge { bytes: usize, limit: u64 },
+    /// The payload did not decode.
+    Undecodable,
+    /// The answer names another collection than the one asked for.
+    WrongCollection { named: Option<String> },
+    /// The answer carries no collection.
+    Empty,
+    /// This collection is never restored from the primary (the block list, an
+    /// unknown name, or an app-state policy that does not take snapshots).
+    NotAdmitted,
+    /// The connection went while the answer was being prepared; the collection
+    /// is synced from the server instead.
+    Interrupted,
+    /// The records could not be applied: a key still missing, a MAC that does
+    /// not verify, or a store failure.
+    ApplyFailed,
+}
+
 /// A label was associated with or removed from a single message on a linked
 /// device (`label_message`). `action.labeled == Some(true)` means the label was
 /// added.
@@ -3212,12 +3277,13 @@ mod tests {
         assert_eq!(EventKind::CallLogHistory as u8, 77);
         assert_eq!(EventKind::UnarchiveChatsSettingUpdate as u8, 78);
         assert_eq!(EventKind::LabelSublistUpdate as u8, 79);
+        assert_eq!(EventKind::AppStateRecovery as u8, 80);
     }
 
     #[test]
     fn event_kind_list_is_discriminant_ordered() {
-        assert_eq!(EventKind::ALL.len(), 80);
-        assert_eq!(EventKind::ALL.last(), Some(&EventKind::LabelSublistUpdate));
+        assert_eq!(EventKind::ALL.len(), 81);
+        assert_eq!(EventKind::ALL.last(), Some(&EventKind::AppStateRecovery));
         assert!(EventKind::ALL.len() <= EventKind::CAPACITY as usize);
         for (i, &kind) in EventKind::ALL.iter().enumerate() {
             assert_eq!(kind as u8 as usize, i);

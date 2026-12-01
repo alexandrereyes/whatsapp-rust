@@ -969,7 +969,12 @@ impl From<GroupMetadataResponse> for GroupMetadata {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct CreateGroupResult {
+    /// The group, listing only the participants that are in it.
     pub metadata: GroupMetadata,
+    /// What became of each participant the server's reply named, in reply
+    /// order, the creator included. One that was not added carries `error`,
+    /// and a 403 the V4 invite to send them instead.
+    pub participants: Vec<ParticipantChangeResponse>,
 }
 
 pub struct Groups<'a> {
@@ -1902,10 +1907,11 @@ impl<'a> Groups<'a> {
                 .await;
         }
 
-        let group = self.client.execute(GroupCreateIq::new(options)).await?;
+        let created = self.client.execute(GroupCreateIq::new(options)).await?;
 
         Ok(CreateGroupResult {
-            metadata: GroupMetadata::from(group),
+            metadata: GroupMetadata::from(created.group),
+            participants: created.participants,
         })
     }
 

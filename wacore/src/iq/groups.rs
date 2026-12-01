@@ -2111,10 +2111,23 @@ impl GroupCreateIq {
     }
 }
 
+/// What the server answered a group creation: the group, and what became of
+/// each participant the reply named.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct GroupCreateResponse {
+    /// The group, listing only the participants that are in it.
+    pub group: GroupMetadataResponse,
+    /// One per `<participant>` of the reply, in reply order. One that was not
+    /// added carries `error` (and the V4 invite for a 403); WA Web's
+    /// `createParticipantMixins` names these per participant.
+    pub participants: Vec<ParticipantChangeResponse>,
+}
+
 impl IqSpec for GroupCreateIq {
     // Server's `<create>` reply carries the full `<group>` node, so callers
     // can skip a follow-up `fetch_metadata` IQ. Mirrors WA Web's CreateJob.
-    type Response = GroupMetadataResponse;
+    type Response = GroupCreateResponse;
     type Error = GroupNodeError;
 
     fn build_iq(&self) -> InfoQuery<'static> {
@@ -2144,7 +2157,27 @@ impl IqSpec for GroupCreateIq {
         }
         info.is_hidden_group |= self.options.hidden_group;
 
-        Ok(info)
+        // The same `<participant>` nodes, read for the attributes the metadata
+        // parser does not keep: one that carries `error` was not added, and
+        // must not be listed among the members.
+        let group_node = response
+            .get_optional_child("group")
+            .or_else(|| response.get_optional_child("community"))
+            .ok_or(GroupNodeError::MissingCreateResult)?;
+        let participants = group_node
+            .get_children_by_tag("participant")
+            .map(|node| ParticipantChangeResponse::try_from_node_ref(node))
+            .collect::<Result<Vec<_>, _>>()?;
+        info.participants.retain(|member| {
+            !participants
+                .iter()
+                .any(|one| one.error.is_some() && one.jid == member.jid)
+        });
+
+        Ok(GroupCreateResponse {
+            group: info,
+            participants,
+        })
     }
 }
 
@@ -6764,9 +6797,67 @@ mod tests {
             .build();
         let response = spec.parse_response(&iq.as_node_ref()).unwrap();
 
-        assert!(response.is_parent_group);
-        assert!(response.parent_membership_approval_required);
-        assert!(response.allow_non_admin_sub_group_creation);
+        assert!(response.group.is_parent_group);
+        assert!(response.group.parent_membership_approval_required);
+        assert!(response.group.allow_non_admin_sub_group_creation);
+    }
+
+    /// The create reply names each participant, and one that was not added
+    /// carries why (WA Web `createParticipantMixins`). It is reported per
+    /// participant and kept out of the members.
+    #[test]
+    fn test_group_create_iq_reports_each_participant_and_keeps_refused_ones_out() {
+        let spec = GroupCreateIq::new(GroupCreateOptions::new("Equipe"));
+        let iq = NodeBuilder::new("iq")
+            .children([NodeBuilder::new("group")
+                .attr("id", "120363000000000001")
+                .attr("subject", "Equipe")
+                .children([
+                    NodeBuilder::new("participant")
+                        .attr("jid", "100000000001@lid")
+                        .attr("type", "superadmin")
+                        .build(),
+                    NodeBuilder::new("participant")
+                        .attr("jid", "100000000002@lid")
+                        .attr("phone_number", "5511999990002@s.whatsapp.net")
+                        .build(),
+                    NodeBuilder::new("participant")
+                        .attr("jid", "100000000003@lid")
+                        .attr("error", "403")
+                        .children([NodeBuilder::new("add_request")
+                            .attr("code", "AbCd")
+                            .attr("expiration", "1763654400")
+                            .build()])
+                        .build(),
+                    NodeBuilder::new("participant")
+                        .attr("jid", "5511999990009@s.whatsapp.net")
+                        .attr("error", "404")
+                        .build(),
+                ])
+                .build()])
+            .build();
+        let response = spec.parse_response(&iq.as_node_ref()).unwrap();
+
+        let members: Vec<String> = response
+            .group
+            .participants
+            .iter()
+            .map(|p| p.jid.to_string())
+            .collect();
+        assert_eq!(members, ["100000000001@lid", "100000000002@lid"]);
+        let errors: Vec<Option<&str>> = response
+            .participants
+            .iter()
+            .map(|p| p.error.as_deref())
+            .collect();
+        assert_eq!(errors, [None, None, Some("403"), Some("404")]);
+        assert_eq!(
+            response.participants[2].add_request,
+            Some(AddRequestInfo {
+                code: "AbCd".into(),
+                expiration: 1763654400
+            })
+        );
     }
 
     /// Overlay must not promote a `false` request flag to `true`.
@@ -6791,8 +6882,8 @@ mod tests {
             .build();
         let response = spec.parse_response(&iq.as_node_ref()).unwrap();
 
-        assert!(response.is_parent_group);
-        assert!(!response.allow_non_admin_sub_group_creation);
+        assert!(response.group.is_parent_group);
+        assert!(!response.group.allow_non_admin_sub_group_creation);
     }
 
     /// Server-set `<allow_non_admin_sub_group_creation>` must survive a
@@ -6817,8 +6908,8 @@ mod tests {
             .build();
         let response = spec.parse_response(&iq.as_node_ref()).unwrap();
 
-        assert!(response.is_parent_group);
-        assert!(response.allow_non_admin_sub_group_creation);
+        assert!(response.group.is_parent_group);
+        assert!(response.group.allow_non_admin_sub_group_creation);
     }
 
     #[test]
@@ -6895,9 +6986,9 @@ mod tests {
             .build();
         let response = spec.parse_response(&iq.as_node_ref()).unwrap();
 
-        assert!(!response.is_parent_group);
-        assert_eq!(response.parent_group_jid, Some(parent));
-        assert!(!response.allow_non_admin_sub_group_creation);
+        assert!(!response.group.is_parent_group);
+        assert_eq!(response.group.parent_group_jid, Some(parent));
+        assert!(!response.group.allow_non_admin_sub_group_creation);
     }
 
     #[test]
@@ -6967,8 +7058,8 @@ mod tests {
             .build();
         let response = spec.parse_response(&iq.as_node_ref()).unwrap();
 
-        assert!(!response.is_parent_group);
-        assert!(!response.allow_non_admin_sub_group_creation);
+        assert!(!response.group.is_parent_group);
+        assert!(!response.group.allow_non_admin_sub_group_creation);
     }
 
     /// Mode values are not in the token dictionary, so on the wire they

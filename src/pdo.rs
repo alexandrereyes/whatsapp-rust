@@ -60,6 +60,12 @@ impl From<crate::client::SessionEnsureError> for PdoError {
     }
 }
 
+use wacore::types::events::{AppStateRecoveryFailure as Failure, AppStateRecoveryOutcome};
+
+fn recovery_failed(failure: Failure) -> AppStateRecoveryOutcome {
+    AppStateRecoveryOutcome::Failed(failure)
+}
+
 #[derive(thiserror::Error)]
 enum PdoMessageInfoError {
     #[error("WebMessageInfo missing key")]
@@ -1184,6 +1190,7 @@ impl Client {
                 warn!(
                     "Snapshot recovery response for {name} carries no result; it may be asked for again"
                 );
+                self.announce_recovery(&name, Some(request_id), recovery_failed(Failure::Empty));
             }
         }
     }
@@ -1222,6 +1229,11 @@ impl Client {
                     proc.take_recovery_request_by_id(request_id).await;
                     warn!(
                         "Snapshot recovery response for {name} carries no collection; it may be asked for again"
+                    );
+                    self.announce_recovery(
+                        &name,
+                        Some(request_id),
+                        recovery_failed(Failure::Empty),
                     );
                 }
                 wacore::appstate_sync::RecoveryClaim::AlreadyAnswering(_) => {}
@@ -1312,6 +1324,16 @@ impl Client {
                 "Snapshot recovery for {about} is {} bytes on the wire, over the {max_wire} this path allows; refusing it",
                 blob.len()
             );
+            if let Some(name) = &asked {
+                self.announce_recovery(
+                    name,
+                    Some(request_id),
+                    recovery_failed(Failure::TooLarge {
+                        bytes: blob.len(),
+                        limit: max_wire,
+                    }),
+                );
+            }
             return;
         }
         if asked.is_some() {
@@ -1482,6 +1504,11 @@ impl Client {
                         warn!(
                             "Snapshot recovery response for {name} {e}; the collection may be asked for again"
                         );
+                        self.announce_recovery(
+                            name,
+                            Some(&request_id),
+                            recovery_failed(Failure::Undecodable),
+                        );
                     }
                     None => warn!(
                         "Discarding the unrequested snapshot recovery response {request_id}: {e}"
@@ -1499,6 +1526,13 @@ impl Client {
                 warn!(
                     "Snapshot recovery answering the ask for {asked} names {}; refusing it",
                     other.unwrap_or("nothing")
+                );
+                self.announce_recovery(
+                    &asked,
+                    Some(&request_id),
+                    recovery_failed(Failure::WrongCollection {
+                        named: other.map(str::to_owned),
+                    }),
                 );
                 return;
             }

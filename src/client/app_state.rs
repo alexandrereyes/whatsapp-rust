@@ -16,6 +16,7 @@ use crate::features::{AppStateError, AppStateResyncMode, AppStateResyncReport};
 use crate::request::DEFAULT_IQ_TIMEOUT;
 use std::borrow::Cow;
 use wacore::appstate_sync::{AppStateMutationPersistence, MetadataValidatedPatchList};
+use wacore::types::events::{AppStateRecovery, AppStateRecoveryFailure, AppStateRecoveryOutcome};
 
 pub(crate) struct AppStateSyncFailure(Box<AppStateSyncFailureKind>);
 
@@ -3550,7 +3551,7 @@ impl Client {
         request_id: Option<&str>,
         recovery: waproto::whatsapp::SyncdSnapshotRecovery,
     ) {
-        self.write_recovered_collection(name, recovery).await;
+        let outcome = self.write_recovered_collection(name, recovery).await;
         // Released at every ending, applied or not, and whichever id the ask
         // was made under. The question it raised has been answered -- with this
         // collection, or with one this side refused or already holds past --
@@ -3559,23 +3560,43 @@ impl Client {
         self.get_app_state_processor()
             .end_recovery_answer(name, request_id)
             .await;
+        self.announce_recovery(name, request_id, outcome);
+    }
+
+    /// Tell the host what became of an answered recovery. The SDK has nobody to
+    /// return it to: the answer arrives on the inbound path, long after the ask.
+    pub(crate) fn announce_recovery(
+        &self,
+        name: &str,
+        request_id: Option<&str>,
+        outcome: AppStateRecoveryOutcome,
+    ) {
+        self.core.event_bus.dispatch(Event::AppStateRecovery(
+            AppStateRecovery::builder()
+                .collection(name)
+                .maybe_request_id(request_id.map(str::to_owned))
+                .outcome(outcome)
+                .build(),
+        ));
     }
 
     async fn write_recovered_collection(
         &self,
         name: &str,
         recovery: waproto::whatsapp::SyncdSnapshotRecovery,
-    ) {
+    ) -> AppStateRecoveryOutcome {
+        use AppStateRecoveryFailure as Failure;
+        use AppStateRecoveryOutcome as Outcome;
         if !matches!(self.authoritative_app_state(), Ok(false)) {
             warn!(target: "Client/AppState", "Not restoring a peer snapshot without a snapshot-compatible app-state policy");
-            return;
+            return Outcome::Failed(Failure::NotAdmitted);
         }
         let patch_name = name.parse::<WAPatchName>().unwrap_or(WAPatchName::Unknown);
         let admitted = match RecoveryCollection::admit(patch_name) {
             Ok(admitted) => admitted,
             Err(reason) => {
                 warn!(target: "Client/AppState", "Refusing snapshot recovery for {name}: {reason:?}");
-                return;
+                return Outcome::Failed(Failure::NotAdmitted);
             }
         };
 
@@ -3598,7 +3619,10 @@ impl Client {
                 "Snapshot recovery for {name} carries {} records, over the {allowed} allowed; refusing it",
                 recovery.mutation_records.len()
             );
-            return;
+            return Outcome::Failed(Failure::TooManyRecords {
+                records: recovery.mutation_records.len(),
+                limit: allowed,
+            });
         }
 
         let proc = self.get_app_state_processor();
@@ -3621,7 +3645,10 @@ impl Client {
                 "Discarding the primary's {name} at v{offered}: this side already holds v{}",
                 state.version
             );
-            return;
+            return Outcome::Stale {
+                held: state.version,
+                offered,
+            };
         }
 
         // The keys the primary signed these records with, asked for before the
@@ -3700,7 +3727,7 @@ impl Client {
                 "Gave up waiting to reserve {name} for a snapshot recovery; syncing it instead"
             );
             self.converge_after_dropped_recovery_weak(patch_name);
-            return;
+            return Outcome::Failed(Failure::Interrupted);
         };
 
         // The generation check above is true only until the next await. Beneath
@@ -3755,6 +3782,10 @@ impl Client {
                     )
                     .await;
                 }
+                Outcome::Applied {
+                    mutations: total,
+                    version: recovery_version,
+                }
             }
             Ok(wacore::appstate_sync::RecoveryOutcome::Retired) => {
                 info!(
@@ -3762,12 +3793,14 @@ impl Client {
                     "Discarding the primary's {name} at v{recovery_version}: the connection went while it was being prepared; syncing it instead"
                 );
                 self.converge_after_dropped_recovery_weak(patch_name);
+                Outcome::Failed(Failure::Interrupted)
             }
             Ok(wacore::appstate_sync::RecoveryOutcome::Stale { held, offered }) => {
                 info!(
                     target: "Client/AppState",
                     "Discarding the primary's {name} at v{offered}: this side already holds v{held}"
                 );
+                Outcome::Stale { held, offered }
             }
             Err(e) => {
                 // The ask is released all the same, by the caller. One request
@@ -3785,6 +3818,7 @@ impl Client {
                     target: "Client/AppState",
                     "Failed to apply the snapshot recovery for {name}: {e}"
                 );
+                Outcome::Failed(Failure::ApplyFailed)
             }
         }
     }
@@ -4866,6 +4900,106 @@ mod tests {
         recovery.version = buffa::MessageField::some(synced);
         recovery.collection_lthash = Some(vec![0x5A; 128]);
         recovery
+    }
+
+    /// What became of each answered recovery reaches the host as one event,
+    /// so a consumer can tell an applied collection from a refused one.
+    #[tokio::test]
+    async fn every_answered_recovery_tells_the_host_what_became_of_it() {
+        use crate::types::events::{EventHandler, EventInterest, EventKind};
+        struct Seen(std::sync::Mutex<Vec<AppStateRecovery>>);
+        impl EventHandler for Seen {
+            fn handle_event(&self, event: Arc<Event>) {
+                if let Event::AppStateRecovery(recovery) = &*event {
+                    self.0.lock().unwrap().push(recovery.clone());
+                }
+            }
+        }
+        let client = crate::test_utils::create_test_client_with_name("recovery-event").await;
+        let seen = Arc::new(Seen(Default::default()));
+        let _subscription = client.subscribe(
+            EventInterest::of(&[EventKind::AppStateRecovery]),
+            seen.clone(),
+        );
+        client
+            .persistence_manager
+            .backend()
+            .set_version(
+                "regular_low",
+                wacore::appstate::hash::HashState {
+                    version: 7,
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        client
+            .apply_recovered_collection(
+                "regular_low",
+                Some("asked"),
+                empty_recovery("regular_low", 8),
+            )
+            .await;
+        // The version it already holds is not applied again.
+        client
+            .apply_recovered_collection("regular_low", None, empty_recovery("regular_low", 8))
+            .await;
+        client
+            .apply_recovered_collection("critical_block", None, empty_recovery("critical_block", 9))
+            .await;
+        let mut crowded = empty_recovery("regular", 9);
+        crowded.mutation_records = vec![wa::SyncdPlainTextRecord::default(); 2001];
+        client
+            .apply_recovered_collection("regular", Some("crowded"), crowded)
+            .await;
+
+        let seen = seen.0.lock().unwrap().clone();
+        let told: Vec<_> = seen
+            .iter()
+            .map(|one| {
+                (
+                    one.collection.as_str(),
+                    one.request_id.as_deref(),
+                    one.outcome.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            told,
+            vec![
+                (
+                    "regular_low",
+                    Some("asked"),
+                    AppStateRecoveryOutcome::Applied {
+                        mutations: 0,
+                        version: 8
+                    }
+                ),
+                (
+                    "regular_low",
+                    None,
+                    AppStateRecoveryOutcome::Stale {
+                        held: 8,
+                        offered: 8
+                    }
+                ),
+                (
+                    "critical_block",
+                    None,
+                    AppStateRecoveryOutcome::Failed(AppStateRecoveryFailure::NotAdmitted)
+                ),
+                (
+                    "regular",
+                    Some("crowded"),
+                    AppStateRecoveryOutcome::Failed(AppStateRecoveryFailure::TooManyRecords {
+                        records: 2001,
+                        limit: 2000
+                    })
+                ),
+            ]
+        );
     }
 
     /// The phone answers whenever it answers, and the connection that asked
